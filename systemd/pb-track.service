@@ -1,0 +1,17 @@
+[Unit]
+Description=pb-track game playtime tracker
+After=default.target
+
+[Service]
+Type=simple
+ExecStart=%h/.local/bin/pb-track daemon
+Restart=on-failure
+RestartSec=5
+# Stay out of the way of games.
+Nice=10
+IOSchedulingClass=idle
+CPUSchedulingPolicy=batch
+MemoryMax=64M
+
+[Install]
+WantedBy=default.target

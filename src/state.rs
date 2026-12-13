@@ -1,0 +1,94 @@
+//! Live state the daemon publishes to $XDG_RUNTIME_DIR/pb-track/state.json (tmpfs)
+//! for `pb-track status`.
+
+use serde::{Deserialize, Serialize};
+use std::path::PathBuf;
+
+use crate::util::runtime_dir;
+
+#[derive(Debug, Default, Serialize, Deserialize)]
+pub struct LiveState {
+    pub pid: u32,
+    pub started_at: i64,
+    pub updated_at: i64,
+    pub poll_interval_secs: u64,
+    pub running: bool,
+    pub games: Vec<LiveGame>,
+    pub roblox: Option<LiveExperience>,
+    pub sober_log: Option<String>,
+    #[serde(default)]
+    pub web_url: Option<String>,
+    #[serde(default)]
+    pub gpu_name: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LiveGame {
+    pub key: String,
+    pub name: String,
+    pub kind: String,
+    #[serde(default)]
+    pub launcher: String,
+    #[serde(default)]
+    pub runner: Option<String>,
+    pub started_at: i64,
+    #[serde(default)]
+    pub perf: Option<LivePerf>,
+}
+
+/// The latest telemetry sample of a running game.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct LivePerf {
+    pub at: i64,
+    pub fps: Option<f64>,
+    pub fps_source: Option<String>,
+    pub cpu_pct: Option<f64>,
+    pub sys_cpu_pct: Option<f64>,
+    pub gpu_pct: Option<f64>,
+    pub ram_mb: Option<f64>,
+    pub vram_mb: Option<f64>,
+    pub vram_total_mb: Option<f64>,
+    pub avg_fps: Option<f64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LiveExperience {
+    #[serde(default)]
+    pub game_id: i64,
+    #[serde(default)]
+    pub roblox_url: Option<String>,
+    pub place_id: u64,
+    pub universe_id: Option<u64>,
+    pub name: Option<String>,
+    pub started_at: i64,
+    #[serde(default)]
+    pub perf: Option<LivePerf>,
+}
+
+pub fn state_path() -> PathBuf {
+    runtime_dir().join("state.json")
+}
+
+impl LiveState {
+    pub fn write(&self) -> std::io::Result<()> {
+        let p = state_path();
+        std::fs::create_dir_all(p.parent().unwrap())?;
+        let tmp = p.with_extension("json.tmp");
+        std::fs::write(&tmp, serde_json::to_vec(self).unwrap_or_default())?;
+        std::fs::rename(tmp, p)
+    }
+
+    pub fn read() -> Option<LiveState> {
+        let data = std::fs::read(state_path()).ok()?;
+        serde_json::from_slice(&data).ok()
+    }
+
+    /// Is the daemon that wrote this still alive and updating?
+    pub fn is_live(&self, now: i64) -> bool {
+        let fresh = now - self.updated_at <= (self.poll_interval_secs as i64) * 3 + 10;
+        let alive = std::fs::read_to_string(format!("/proc/{}/cmdline", self.pid))
+            .map(|c| c.contains("pb-track"))
+            .unwrap_or(false);
+        self.running && fresh && alive
+    }
+}

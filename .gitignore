@@ -1,0 +1,13 @@
+/target
+
+# Personal data: never commit
+*.db
+*.db-wal
+*.db-shm
+*.db-journal
+backups/
+media/
+config.toml
+*baseline*.json
+state.json
+fps

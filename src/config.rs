@@ -1,0 +1,507 @@
+//! ~/.config/pb-track/config.toml: loading, defaults, alias/ignore logic and
+//! comment-preserving edits for the `games --alias/--ignore` CLI.
+
+use anyhow::{Context, Result};
+use serde::Deserialize;
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+
+use crate::util::{glob_match, home_dir, stem};
+
+const TELEMETRY_BLOCK: &str = r#"
+[telemetry]
+# Sample FPS, CPU, RAM, GPU and VRAM while a game runs (all in-process, no subprocesses).
+enabled = true
+# Seconds between samples. Samples are stored as 5-second buckets
+# (30-second buckets once a session passes two hours).
+sample_secs = 2
+# Where MangoHud writes CSV logs (MangoHud.conf: output_folder=..., autostart_log=1).
+# Several directories can be separated with ":". Empty = ~/mangohud_logs,
+# ~/.local/share/MangoHud and ~/Documents/MangoHud.
+mangohud_log_dir = ""
+# NVIDIA GPU index for NVML (libnvidia-ml.so.1 is loaded at runtime if present).
+gpu_index = 0
+"#;
+const THEME_BLOCK: &str = r#"
+[theme]
+# Pywal colors for the dashboard. Empty = $XDG_CACHE_HOME/wal/colors.json
+# (or ~/.cache/wal/colors.json). Missing or invalid → the default dark palette.
+wal_colors_path = ""
+"#;
+
+pub const DEFAULT_CONFIG: &str = r#"# pb-track configuration. The daemon reloads this file automatically.
+
+# How often (seconds) to scan /proc for running games.
+poll_interval_secs = 5
+
+# Skip games that Steam already tracks (Steam games, Proton games launched by Steam).
+# Set to false to track everything.
+exclude_steam = true
+
+# Track Roblox (Sober) and the individual experiences you join.
+track_roblox = true
+
+# Look up Roblox experience names via the public Roblox web API.
+resolve_roblox_names = true
+
+# Sessions shorter than this many seconds are discarded (launcher flickers, crashes).
+min_session_secs = 10
+
+# Apply the built-in ignore list (launchers, Wine helpers, crash reporters, installers).
+use_builtin_ignores = true
+
+# Extra things to ignore. Matched case-insensitively against the executable name
+# (e.g. "BF2042.exe"), its stem ("BF2042") or the game key ("wine:bf2042.exe").
+# "*" wildcards work: "*Launcher*.exe".
+ignore = []
+
+# Native Linux games to track, matched against the process name / executable basename.
+# Example: native_games = ["factorio", "hl2_linux", "java"]
+native_games = []
+
+# Time zone for daily totals, streaks, clock buckets and the session log.
+timezone = "Europe/Stockholm"
+
+# Leaving and rejoining the same game within this many seconds (Roblox server
+# hops, a quick relaunch) continues the previous session instead of starting a new one.
+hop_merge_secs = 90
+
+# Optional: SteamGridDB API key (https://www.steamgriddb.com/profile/preferences/api)
+# to fetch icons and banners for non-Roblox games automatically.
+steamgriddb_api_key = ""
+
+# Rename raw executables. Keys match like `ignore` above.
+[aliases]
+# "BF2042.exe" = "Battlefield 2042"
+
+[sober]
+# Directories holding Sober's log files. Empty = auto-detect.
+log_dirs = []
+
+[web]
+# Local dashboard served by `pb-track daemon` (and `pb-track web`).
+enabled = true
+bind = "127.0.0.1"
+port = 7842
+
+[backup]
+# Weekly consistent SQLite snapshots in ~/.local/share/pb-track/backups/
+enabled = true
+interval_days = 7
+keep = 8
+
+[telemetry]
+# Sample FPS, CPU, RAM, GPU and VRAM while a game runs (all in-process, no subprocesses).
+enabled = true
+# Seconds between samples. Samples are stored as 5-second buckets
+# (30-second buckets once a session passes two hours).
+sample_secs = 2
+# Where MangoHud writes CSV logs (MangoHud.conf: output_folder=..., autostart_log=1).
+# Several directories can be separated with ":". Empty = ~/mangohud_logs,
+# ~/.local/share/MangoHud and ~/Documents/MangoHud.
+mangohud_log_dir = ""
+# NVIDIA GPU index for NVML (libnvidia-ml.so.1 is loaded at runtime if present).
+gpu_index = 0
+
+[theme]
+# Pywal colors for the dashboard. Empty = $XDG_CACHE_HOME/wal/colors.json
+# (or ~/.cache/wal/colors.json). Missing or invalid → the default dark palette.
+wal_colors_path = ""
+"#;
+
+/// Launchers, Wine/Proton plumbing and helpers that are never games.
+pub const BUILTIN_IGNORES: &[&str] = &[
+    // EA App / Origin
+    "EADesktop.exe", "EABackgroundService.exe", "EALocalHostSvc.exe", "EAConnect_microsoft.exe",
+    "EACefSubProcess.exe", "EALauncher.exe", "Link2EA.exe", "EAAntiCheat.GameServiceLauncher.exe",
+    "EAAntiCheat.Installer.exe", "EACrashReporter.exe", "ErrorReporter.exe", "Origin.exe",
+    "OriginWebHelperService.exe", "OriginThinSetupInternal.exe", "IGOProxy*.exe",
+    // Ubisoft Connect
+    "upc.exe", "UbisoftConnect.exe", "UbisoftGameLauncher.exe", "UbisoftGameLauncher64.exe",
+    "UplayWebCore.exe", "UplayService.exe", "UplayCrashReporter.exe", "uplay*.exe",
+    // Battle.net
+    "Battle.net.exe", "Battle.net Launcher.exe", "Battle.net Helper.exe", "Agent.exe",
+    "BlizzardError.exe", "Blizzard Battle.net*.exe",
+    // Epic / GOG / Rockstar / Riot / misc launchers
+    "EpicGamesLauncher.exe", "EpicWebHelper.exe", "EpicOnlineServices*.exe", "EOSOverlayRenderer*.exe",
+    "GalaxyClient*.exe", "GalaxyCommunication.exe", "GOG Galaxy*.exe", "RockstarService.exe",
+    "Launcher.exe", "LauncherPatcher.exe", "SocialClubHelper.exe", "RockstarErrorHandler.exe",
+    "RiotClientServices.exe", "RiotClientUx*.exe", "RiotClientCrashHandler.exe",
+    "steam.exe", "steamwebhelper.exe", "steamerrorreporter*.exe", "gameoverlayui*.exe",
+    "Overwolf*.exe", "msedgewebview2.exe", "QtWebEngineProcess.exe", "CefSharp*.exe",
+    "*WebHelper*.exe", "UnrealCEFSubProcess.exe", "PnkBstr*.exe", "BEService*.exe",
+    "EasyAntiCheat*.exe", "start_protected_game.exe", "*AntiCheat*.exe", "EOSBootstrapper*.exe",
+    "BattlEye*.exe", "BELauncher*.exe", "vgc.exe", "vgtray.exe", "xigncode*.exe", "nProtect*.exe",
+    "GameGuard*.exe", "EADM*.exe", "EAUninstall*.exe", "EAInstaller*.exe", "Ubisoft*Helper*.exe",
+    "UbisoftExtension*.exe", "BlizzardBrowser.exe", "Blizzard Update Agent*.exe", "BlizzardUpdateAgent*.exe",
+    "*CefSubProcess*.exe", "*Overlay*.exe", "*Helper.exe",
+    // Wine / Proton plumbing
+    "wine", "wine64", "wine-preloader", "wine64-preloader", "wineserver", "winedevice.exe",
+    "services.exe", "explorer.exe", "plugplay.exe", "svchost.exe", "rpcss.exe",
+    "winemenubuilder.exe", "conhost.exe", "start.exe", "cmd.exe", "rundll32.exe",
+    "regedit.exe", "msiexec.exe", "tabtip.exe", "mscorsvw.exe", "iexplore.exe", "winecfg.exe",
+    "wineboot.exe", "xalia.exe", "control.exe", "dllhost.exe", "taskmgr.exe", "powershell.exe",
+    // crash handlers, installers, updaters
+    "*CrashHandler*.exe", "*CrashReport*.exe", "*crashpad*.exe", "*ErrorReporter*.exe",
+    "unins*.exe", "*setup*.exe", "*installer*.exe", "*redist*.exe", "vc_redist*.exe",
+    "dxsetup.exe", "dotNetFx*.exe", "*updater*.exe", "*Bootstrapper*.exe",
+];
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default)]
+pub struct Config {
+    pub poll_interval_secs: u64,
+    pub exclude_steam: bool,
+    pub track_roblox: bool,
+    pub resolve_roblox_names: bool,
+    pub min_session_secs: i64,
+    pub use_builtin_ignores: bool,
+    pub ignore: Vec<String>,
+    pub native_games: Vec<String>,
+    pub timezone: String,
+    pub hop_merge_secs: i64,
+    pub steamgriddb_api_key: String,
+    pub aliases: BTreeMap<String, String>,
+    pub sober: SoberConfig,
+    pub web: WebConfig,
+    pub backup: BackupConfig,
+    pub telemetry: TelemetryConfig,
+    pub theme: ThemeConfig,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default)]
+pub struct TelemetryConfig {
+    pub enabled: bool,
+    pub sample_secs: u64,
+    pub mangohud_log_dir: String,
+    pub gpu_index: u32,
+}
+
+impl Default for TelemetryConfig {
+    fn default() -> Self {
+        TelemetryConfig { enabled: true, sample_secs: 2, mangohud_log_dir: String::new(), gpu_index: 0 }
+    }
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default)]
+pub struct ThemeConfig {
+    pub wal_colors_path: String,
+}
+
+impl ThemeConfig {
+    pub fn colors_path(&self) -> PathBuf {
+        if !self.wal_colors_path.trim().is_empty() {
+            return crate::util::expand_tilde(self.wal_colors_path.trim());
+        }
+        crate::util::cache_dir().join("wal/colors.json")
+    }
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default)]
+pub struct WebConfig {
+    pub enabled: bool,
+    pub bind: String,
+    pub port: u16,
+}
+
+impl Default for WebConfig {
+    fn default() -> Self {
+        WebConfig { enabled: true, bind: "127.0.0.1".into(), port: 7842 }
+    }
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default)]
+pub struct BackupConfig {
+    pub enabled: bool,
+    pub interval_days: i64,
+    pub keep: usize,
+}
+
+impl Default for BackupConfig {
+    fn default() -> Self {
+        BackupConfig { enabled: true, interval_days: 7, keep: 8 }
+    }
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default)]
+pub struct SoberConfig {
+    pub log_dirs: Vec<String>,
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        Config {
+            poll_interval_secs: 5,
+            exclude_steam: true,
+            track_roblox: true,
+            resolve_roblox_names: true,
+            min_session_secs: 10,
+            use_builtin_ignores: true,
+            ignore: vec![],
+            native_games: vec![],
+            timezone: "Europe/Stockholm".into(),
+            hop_merge_secs: 90,
+            steamgriddb_api_key: String::new(),
+            aliases: BTreeMap::new(),
+            sober: SoberConfig::default(),
+            web: WebConfig::default(),
+            backup: BackupConfig::default(),
+            telemetry: TelemetryConfig::default(),
+            theme: ThemeConfig::default(),
+        }
+    }
+}
+
+pub fn config_dir() -> PathBuf {
+    std::env::var_os("XDG_CONFIG_HOME")
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute())
+        .unwrap_or_else(|| home_dir().join(".config"))
+        .join("pb-track")
+}
+
+pub fn config_path() -> PathBuf {
+    config_dir().join("config.toml")
+}
+
+impl Config {
+    /// Load the config, writing the commented default file if none exists.
+    pub fn load_or_create() -> Result<Config> {
+        let path = config_path();
+        if !path.exists() {
+            std::fs::create_dir_all(config_dir())?;
+            std::fs::write(&path, DEFAULT_CONFIG)
+                .with_context(|| format!("writing {}", path.display()))?;
+        } else {
+            add_missing_sections(&path);
+        }
+        Self::load_from(&path)
+    }
+
+    pub fn load_from(path: &Path) -> Result<Config> {
+        let text = std::fs::read_to_string(path)
+            .with_context(|| format!("reading {}", path.display()))?;
+        let mut cfg: Config =
+            toml::from_str(&text).with_context(|| format!("parsing {}", path.display()))?;
+        cfg.poll_interval_secs = cfg.poll_interval_secs.clamp(1, 300);
+        cfg.hop_merge_secs = cfg.hop_merge_secs.clamp(0, 3600);
+        cfg.telemetry.sample_secs = cfg.telemetry.sample_secs.clamp(1, 60);
+        Ok(cfg)
+    }
+
+    /// The configured time zone (falls back to Europe/Stockholm if the name is unknown).
+    pub fn tz(&self) -> chrono_tz::Tz {
+        self.timezone.parse().unwrap_or(chrono_tz::Europe::Stockholm)
+    }
+
+    fn matches(pattern: &str, key: &str, raw: &str) -> bool {
+        let p = pattern.to_lowercase();
+        let raw_l = raw.to_lowercase();
+        glob_match(&p, &raw_l)
+            || glob_match(&p, &stem(&raw_l))
+            || glob_match(&p, &key.to_lowercase())
+    }
+
+    pub fn is_builtin_ignored(&self, raw: &str) -> bool {
+        self.use_builtin_ignores
+            && BUILTIN_IGNORES.iter().any(|p| Self::matches(p, "", raw))
+    }
+
+    pub fn is_user_ignored(&self, key: &str, raw: &str) -> bool {
+        self.ignore.iter().any(|p| Self::matches(p, key, raw))
+    }
+
+    #[cfg(test)]
+    pub fn is_ignored(&self, key: &str, raw: &str) -> bool {
+        self.is_user_ignored(key, raw) || self.is_builtin_ignored(raw)
+    }
+
+    pub fn alias(&self, key: &str, raw: &str) -> Option<&str> {
+        self.aliases
+            .iter()
+            .find(|(k, _)| Self::matches(k, key, raw))
+            .map(|(_, v)| v.as_str())
+    }
+
+    /// Human-friendly name for a game: alias, else a cleaned-up raw name.
+    pub fn display_name(&self, key: &str, raw: &str) -> String {
+        if let Some(a) = self.alias(key, raw) {
+            return a.to_string();
+        }
+        if key == "roblox" {
+            return "Roblox".to_string();
+        }
+        if raw.to_lowercase().ends_with(".exe") {
+            return stem(raw);
+        }
+        raw.to_string()
+    }
+
+    /// Sober log directories: configured ones, or the known locations.
+    pub fn sober_log_dirs(&self) -> Vec<PathBuf> {
+        if !self.sober.log_dirs.is_empty() {
+            return self.sober.log_dirs.iter().map(|d| crate::util::expand_tilde(d)).collect();
+        }
+        let base = home_dir().join(".var/app/org.vinegarhq.Sober");
+        let mut dirs = Vec::new();
+        // A non-flatpak Sober (or a custom XDG_DATA_HOME) keeps logs here.
+        if let Some(x) = std::env::var_os("XDG_DATA_HOME").map(PathBuf::from).filter(|p| p.is_absolute()) {
+            dirs.push(x.join("sober/sober_logs"));
+        }
+        dirs.extend([
+            base.join("data/sober/sober_logs"),
+            base.join("data/sober/appData/logs"),
+            base.join("data/sober/logs"),
+            home_dir().join(".local/share/sober/sober_logs"),
+        ]);
+        dirs.dedup();
+        dirs
+    }
+}
+
+/// Append documented sections that older config files don't have yet.
+fn add_missing_sections(path: &Path) {
+    let Ok(text) = std::fs::read_to_string(path) else { return };
+    let has = |name: &str| text.lines().any(|l| l.trim() == name);
+    let mut extra = String::new();
+    if !has("[telemetry]") {
+        extra.push_str(TELEMETRY_BLOCK);
+    }
+    if !has("[theme]") {
+        extra.push_str(THEME_BLOCK);
+    }
+    if extra.is_empty() {
+        return;
+    }
+    // Only if the result still parses (never break a hand-edited file).
+    let new = format!("{}{}{}", text, if text.ends_with('\n') { "" } else { "\n" }, extra);
+    if toml::from_str::<Config>(&new).is_ok() {
+        let tmp = path.with_extension("toml.tmp");
+        if std::fs::write(&tmp, &new).is_ok() {
+            let _ = std::fs::rename(&tmp, path);
+        }
+    }
+}
+
+// ---------- comment-preserving edits ----------
+
+fn edit_doc(f: impl FnOnce(&mut toml_edit::DocumentMut) -> bool) -> Result<bool> {
+    // Make sure the file exists with defaults first.
+    Config::load_or_create()?;
+    let path = config_path();
+    let text = std::fs::read_to_string(&path)?;
+    let mut doc: toml_edit::DocumentMut =
+        text.parse().with_context(|| format!("parsing {}", path.display()))?;
+    let changed = f(&mut doc);
+    if changed {
+        let tmp = path.with_extension("toml.tmp");
+        std::fs::write(&tmp, doc.to_string())?;
+        std::fs::rename(&tmp, &path)?;
+    }
+    Ok(changed)
+}
+
+fn ensure_table<'a>(doc: &'a mut toml_edit::DocumentMut, name: &str) -> &'a mut toml_edit::Table {
+    if !doc.contains_table(name) {
+        doc[name] = toml_edit::table();
+    }
+    doc[name].as_table_mut().expect("table")
+}
+
+fn ensure_array<'a>(doc: &'a mut toml_edit::DocumentMut, name: &str) -> &'a mut toml_edit::Array {
+    if doc.get(name).and_then(|v| v.as_array()).is_none() {
+        doc[name] = toml_edit::value(toml_edit::Array::new());
+    }
+    doc[name].as_array_mut().expect("array")
+}
+
+pub fn set_alias(raw: &str, name: &str) -> Result<bool> {
+    edit_doc(|doc| {
+        let t = ensure_table(doc, "aliases");
+        // Replace any existing alias for the same raw name, whatever its case.
+        let existing: Vec<String> = t
+            .iter()
+            .map(|(k, _)| k.to_string())
+            .filter(|k| k.eq_ignore_ascii_case(raw))
+            .collect();
+        for k in existing {
+            t.remove(&k);
+        }
+        t.insert(raw, toml_edit::value(name));
+        true
+    })
+}
+
+pub fn remove_alias(candidates: &[String]) -> Result<bool> {
+    edit_doc(|doc| {
+        let Some(t) = doc.get_mut("aliases").and_then(|v| v.as_table_mut()) else {
+            return false;
+        };
+        let keys: Vec<String> = t
+            .iter()
+            .map(|(k, _)| k.to_string())
+            .filter(|k| candidates.iter().any(|c| c.eq_ignore_ascii_case(k)))
+            .collect();
+        for k in &keys {
+            t.remove(k);
+        }
+        !keys.is_empty()
+    })
+}
+
+pub fn add_ignore(raw: &str) -> Result<bool> {
+    edit_doc(|doc| {
+        let arr = ensure_array(doc, "ignore");
+        if arr.iter().any(|v| v.as_str().is_some_and(|s| s.eq_ignore_ascii_case(raw))) {
+            return false;
+        }
+        arr.push(raw);
+        true
+    })
+}
+
+pub fn remove_ignore(candidates: &[String]) -> Result<bool> {
+    edit_doc(|doc| {
+        let Some(arr) = doc.get_mut("ignore").and_then(|v| v.as_array_mut()) else {
+            return false;
+        };
+        let before = arr.len();
+        arr.retain(|v| {
+            !v.as_str()
+                .is_some_and(|s| candidates.iter().any(|c| c.eq_ignore_ascii_case(s)))
+        });
+        arr.len() != before
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn default_parses() {
+        let c: Config = toml::from_str(DEFAULT_CONFIG).unwrap();
+        assert!(c.exclude_steam);
+        assert_eq!(c.poll_interval_secs, 5);
+    }
+
+    #[test]
+    fn ignores_and_aliases() {
+        let mut c = Config::default();
+        assert!(c.is_ignored("wine:eadesktop.exe", "EADesktop.exe"));
+        assert!(c.is_ignored("wine:upc.exe", "upc.exe"));
+        assert!(c.is_ignored("x", "UnityCrashHandler64.exe"));
+        assert!(c.is_ignored("x", "Battle.net.exe"));
+        assert!(!c.is_ignored("wine:bf2042.exe", "BF2042.exe"));
+        c.aliases.insert("bf2042.EXE".into(), "Battlefield 2042".into());
+        assert_eq!(c.display_name("wine:bf2042.exe", "BF2042.exe"), "Battlefield 2042");
+        assert_eq!(c.display_name("wine:foo.exe", "Foo.exe"), "Foo");
+        c.ignore.push("foo".into());
+        assert!(c.is_ignored("wine:foo.exe", "Foo.exe"));
+    }
+}
