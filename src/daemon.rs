@@ -3,6 +3,10 @@
 //! shutdown signals. It also hosts the local web dashboard and runs the media
 //! fetcher and weekly backups in the background.
 //!
+//! Every detected executable maps to one canonical game (its `app_merge`
+//! target, if any): all processes of a canonical game share one session and
+//! one telemetry track, so merged or aliased binaries are never double counted.
+//!
 //! Reliability rules:
 //! - Every open minute counts; there is no idle detection.
 //! - Leaving and rejoining the same canonical game within `hop_merge_secs`
@@ -19,6 +23,7 @@ use tokio::sync::mpsc;
 
 use crate::config::{config_path, Config};
 use crate::db::Db;
+use crate::mango;
 use crate::procscan::{Detected, Kind, Scanner};
 use crate::roblox_api;
 use crate::sober::{LogEvent, LogTail};
@@ -28,8 +33,10 @@ use crate::util::now;
 
 /// Heartbeats go to SQLite this often; a crash loses at most this much time.
 const FLUSH_EVERY: i64 = 30;
-/// A game must be missing for this many polls before its session ends.
-const GRACE_POLLS: u32 = 1;
+/// A game must be missing this long (and for at least two polls) before its session ends.
+const GRACE_MS: u64 = 3000;
+/// Merges (Manage → merge) are re-read this often.
+const MERGES_EVERY: i64 = 10;
 /// Retry failed Roblox name lookups after this many seconds.
 const RESOLVE_RETRY: i64 = 600;
 /// Wall clock running this much ahead of the monotonic clock means a suspend.
@@ -47,6 +54,26 @@ struct Active {
     last_seen: i64,
     missed: u32,
     pids: Vec<u32>,
+    /// Lowercased executable stems of every binary in this canonical game.
+    stems: Vec<String>,
+    source: String,
+    runtime: Option<String>,
+    title: Option<String>,
+}
+
+/// Every detection of one canonical game this tick.
+struct Canon {
+    key: String,
+    raw_name: String,
+    title: Option<String>,
+    kind: Kind,
+    launcher: &'static str,
+    runner: Option<&'static str>,
+    source: &'static str,
+    runtime: Option<String>,
+    exe_path: String,
+    pids: Vec<u32>,
+    stems: Vec<String>,
 }
 
 struct Experience {
@@ -89,6 +116,16 @@ struct Daemon {
     tracks: HashMap<String, Track>,
     /// Latest sample per active game key ("roblox" covers the experience too).
     live_perf: HashMap<String, LivePerf>,
+    /// app_merge: detected key → canonical key.
+    merges: HashMap<String, String>,
+    last_merges: i64,
+    /// Raw detection keys already recorded in `games` during this run.
+    recorded: HashSet<String>,
+    last_ingest: i64,
+    last_state: Instant,
+    state_dirty: bool,
+    /// Env tags written per session id: 1 = system, 2 = with MangoHud's header.
+    env_stage: HashMap<String, u8>,
 }
 
 fn mtime(p: &std::path::Path) -> Option<std::time::SystemTime> {
@@ -118,10 +155,14 @@ impl Daemon {
                 self.cfg = c;
                 self.scanner.invalidate();
                 self.tail.set_dirs(self.cfg.sober_log_dirs());
-                let (gi, dirs) = (self.cfg.telemetry.gpu_index, telemetry::mango_dirs(&self.cfg.telemetry.mangohud_log_dir));
+                let (gi, dirs) = (self.cfg.telemetry.gpu_index, mango::dirs(&self.cfg.telemetry.mangohud_log_dir));
+                let filter = mango::Filter::from(&self.cfg.mangohud);
                 if let Some(s) = self.sampler.as_mut() {
-                    s.set_config(gi, dirs);
+                    s.set_config(gi, dirs, filter);
                 }
+                // Sources may have been switched off: end what no longer qualifies.
+                self.recorded.clear();
+                self.state_dirty = true;
                 true
             }
             Err(e) => {
@@ -150,29 +191,120 @@ impl Daemon {
         }
     }
 
+    fn grace_polls(&self) -> u32 {
+        (GRACE_MS.div_ceil(self.cfg.poll_ms()) as u32).max(2)
+    }
+
+    fn refresh_merges(&mut self, now: i64) {
+        if now - self.last_merges >= MERGES_EVERY {
+            self.last_merges = now;
+            if let Some(m) = log_err(self.db.app_merges(), "read merges") {
+                self.merges = m.into_iter().collect();
+            }
+        }
+    }
+
+    /// Fold this tick's detections into canonical games.
+    fn canonicalize(&mut self, detected: &[Detected], now: i64) -> Vec<Canon> {
+        let mut out: Vec<Canon> = Vec::new();
+        for d in detected {
+            if self.recorded.insert(d.key.clone()) {
+                let r = self.db.upsert_game(&d.key, &d.raw_name, d.kind.as_str(), &d.exe_path, d.launcher, d.runner, now);
+                log_err(r, "record game");
+                log_err(self.db.set_game_meta(&d.key, d.title.as_deref(), Some(d.source)), "record game title");
+            }
+            let canon = self.merges.get(&d.key).cloned().unwrap_or_else(|| d.key.clone());
+            let stem = crate::util::stem(&d.raw_name).to_lowercase();
+            if let Some(c) = out.iter_mut().find(|c| c.key == canon) {
+                for p in &d.pids {
+                    if !c.pids.contains(p) {
+                        c.pids.push(*p);
+                    }
+                }
+                if !c.stems.contains(&stem) {
+                    c.stems.push(stem);
+                }
+                if d.key == canon {
+                    // The canonical binary itself describes the game best.
+                    c.raw_name = d.raw_name.clone();
+                    c.title = d.title.clone().or(c.title.take());
+                    c.exe_path = d.exe_path.clone();
+                }
+                c.runtime = c.runtime.take().or(d.runtime.clone());
+                continue;
+            }
+            let (raw_name, title) = if canon == d.key {
+                (d.raw_name.clone(), d.title.clone())
+            } else {
+                match self.db.game_names(&canon) {
+                    Ok(Some((r, t))) => (r, t.or(d.title.clone())),
+                    _ => (d.raw_name.clone(), d.title.clone()),
+                }
+            };
+            let mut stems = vec![stem];
+            if canon != d.key {
+                for x in self.db.exe_stems(&canon).unwrap_or_default() {
+                    if !stems.contains(&x) {
+                        stems.push(x);
+                    }
+                }
+            }
+            out.push(Canon {
+                key: canon,
+                raw_name,
+                title,
+                kind: d.kind,
+                launcher: d.launcher,
+                runner: d.runner,
+                source: d.source,
+                runtime: d.runtime.clone(),
+                exe_path: d.exe_path.clone(),
+                pids: d.pids.clone(),
+                stems,
+            });
+        }
+        out
+    }
+
     fn tick(&mut self) {
         self.check_suspend();
         let now = now();
-        self.reload_config_if_changed();
+        if self.reload_config_if_changed() {
+            self.last_merges = 0;
+        }
+        self.refresh_merges(now);
         let detected = self.scanner.scan(&self.cfg);
+        let canon = self.canonicalize(&detected, now);
         let mut seen: HashSet<String> = HashSet::new();
 
-        for d in &detected {
-            seen.insert(d.key.clone());
-            if let Some(a) = self.active.get_mut(&d.key) {
+        for c in &canon {
+            seen.insert(c.key.clone());
+            if let Some(a) = self.active.get_mut(&c.key) {
                 a.last_seen = now;
                 a.missed = 0;
-                a.pids = d.pids.clone();
+                a.pids = c.pids.clone();
+                for st in &c.stems {
+                    if !a.stems.contains(st) {
+                        a.stems.push(st.clone());
+                    }
+                }
+                if a.runtime.is_none() {
+                    a.runtime = c.runtime.clone();
+                }
                 continue;
             }
-            self.start_game(d, now);
+            self.start_game(c, now);
         }
+        // Detected keys that disappeared may be recorded again next time (title/source refresh).
+        let live_raw: HashSet<&String> = detected.iter().map(|d| &d.key).collect();
+        self.recorded.retain(|k| live_raw.contains(k));
 
+        let grace = self.grace_polls();
         let mut ended = Vec::new();
         for (key, a) in self.active.iter_mut() {
             if !seen.contains(key) {
                 a.missed += 1;
-                if a.missed > GRACE_POLLS {
+                if a.missed > grace {
                     ended.push(key.clone());
                 }
             }
@@ -197,6 +329,10 @@ impl Daemon {
         if now - self.last_flush >= FLUSH_EVERY {
             self.flush(now);
         }
+        if now - self.last_ingest >= self.cfg.mangohud.ingest_interval_secs as i64 {
+            self.last_ingest = now;
+            self.ingest_mangohud();
+        }
         if now - self.last_backup_check >= BACKUP_CHECK_EVERY {
             self.last_backup_check = now;
             if let Some(Some(p)) = log_err(crate::backup::maybe_run(&self.db, &self.cfg), "backup") {
@@ -205,24 +341,53 @@ impl Daemon {
         }
         if now - self.last_media >= MEDIA_EVERY {
             self.last_media = now;
-            crate::media::spawn_refresh(self.cfg.clone());
+            if self.cfg.ui.auto_fetch_art {
+                crate::media::spawn_refresh(self.cfg.clone());
+            }
         }
-        self.write_state(true);
+        // Fast polling must not mean constant state-file writes.
+        if self.state_dirty || self.last_state.elapsed() >= Duration::from_millis(1000) {
+            self.write_state(true);
+        }
+    }
+
+    /// Fold finished MangoHud logs into their sessions, then tidy old ones.
+    fn ingest_mangohud(&mut self) {
+        if !self.cfg.telemetry.enabled {
+            return;
+        }
+        if let Some(r) = log_err(mango::ingest(&self.db, &self.cfg), "MangoHud ingestion") {
+            if r.ingested > 0 {
+                eprintln!("pb-track: ingested {} MangoHud log(s)", r.ingested);
+            }
+        }
+        if let Some(n) = log_err(mango::cleanup(&self.db, &self.cfg), "MangoHud cleanup") {
+            if n > 0 {
+                eprintln!("pb-track: removed {n} MangoHud log(s) already stored in the database");
+            }
+        }
     }
 
     fn merge_since(&self, now: i64) -> i64 {
         (now - self.cfg.hop_merge_secs).max(self.merge_barrier)
     }
 
-    fn start_game(&mut self, d: &Detected, now: i64) {
-        let r = self.db.upsert_game(&d.key, &d.raw_name, d.kind.as_str(), &d.exe_path, d.launcher, d.runner, now);
-        if log_err(r, "record game").is_none() {
-            return;
+    fn start_game(&mut self, c: &Canon, now: i64) {
+        if self.db.game_names(&c.key).ok().flatten().is_none() {
+            let r = self.db.upsert_game(&c.key, &c.raw_name, c.kind.as_str(), &c.exe_path, c.launcher, c.runner, now);
+            if log_err(r, "record game").is_none() {
+                return;
+            }
         }
-        self.open_app_session(&d.key, &d.raw_name, d.kind, d.launcher, d.runner, now);
-        if let Some(a) = self.active.get_mut(&d.key) {
-            a.pids = d.pids.clone();
+        self.open_app_session(&c.key, &c.raw_name, c.kind, c.launcher, c.runner, now);
+        if let Some(a) = self.active.get_mut(&c.key) {
+            a.pids = c.pids.clone();
+            a.stems = c.stems.clone();
+            a.source = c.source.to_string();
+            a.runtime = c.runtime.clone();
+            a.title = c.title.clone();
         }
+        self.state_dirty = true;
     }
 
     fn open_app_session(&mut self, key: &str, raw: &str, kind: Kind, launcher: &str, runner: Option<&str>, now: i64) {
@@ -253,21 +418,27 @@ impl Daemon {
                 last_seen: now,
                 missed: 0,
                 pids: Vec::new(),
+                stems: vec![crate::util::stem(raw).to_lowercase()],
+                source: String::new(),
+                runtime: None,
+                title: None,
             },
         );
     }
 
     fn end_game(&mut self, key: &str, at: Option<i64>) {
         if let Some(a) = self.active.remove(key) {
+            self.state_dirty = true;
             let end = at.unwrap_or(a.last_seen);
             self.live_perf.remove(key);
             self.finish_track(&format!("a{}", a.session_id));
             log_err(self.db.end_session(a.session_id, end, self.cfg.min_session_secs), "end session");
             self.drop_track_if_gone(&format!("a{}", a.session_id));
+            self.env_stage.remove(&format!("a{}", a.session_id));
             log_err(self.db.touch_game(key, end), "touch game");
             eprintln!(
                 "pb-track: stopped {} after {}",
-                self.cfg.display_name(key, &a.raw_name),
+                self.cfg.display_name_t(key, &a.raw_name, a.title.as_deref()),
                 crate::util::fmt_duration(end - a.started_at)
             );
             if key == "roblox" {
@@ -279,6 +450,7 @@ impl Daemon {
     fn end_experience(&mut self, at: Option<i64>) {
         if let Some(e) = self.exp.take() {
             let end = at.unwrap_or(e.last_seen);
+            self.state_dirty = true;
             self.finish_track(&format!("r{}", e.id));
             log_err(self.db.end_rsession(e.id, end, self.cfg.min_session_secs), "end roblox session");
             self.drop_track_if_gone(&format!("r{}", e.id));
@@ -311,46 +483,69 @@ impl Daemon {
         let at = now();
         let sample_secs = self.cfg.telemetry.sample_secs as i64;
         let sampler = self.sampler.get_or_insert_with(|| {
-            Sampler::new(self.cfg.telemetry.gpu_index, telemetry::mango_dirs(&self.cfg.telemetry.mangohud_log_dir))
+            Sampler::new(
+                self.cfg.telemetry.gpu_index,
+                mango::dirs(&self.cfg.telemetry.mangohud_log_dir),
+                mango::Filter::from(&self.cfg.mangohud),
+            )
         });
-        // One group per game; Roblox's group feeds the app and the experience session.
+        // One group per canonical game; Roblox's group feeds the app and the experience session.
         let mut keys: Vec<&String> = self.active.keys().collect();
         keys.sort();
         let mut groups = Vec::new();
-        let mut sids: Vec<(String, Vec<(String, i64)>)> = Vec::new();
+        let mut sids: Vec<(String, Vec<(String, i64)>, Option<String>)> = Vec::new();
         for k in keys {
             let a = &self.active[k];
-            let mut names = vec![crate::util::stem(&a.raw_name).to_lowercase()];
-            let shown = self.cfg.display_name(k, &a.raw_name).to_lowercase();
-            if !names.contains(&shown) {
-                names.push(shown.replace(' ', ""));
-                names.push(shown);
-            }
+            let shown = self.cfg.display_name_t(k, &a.raw_name, a.title.as_deref()).to_lowercase();
+            let mut names = vec![shown.replace(' ', ""), shown];
+            let mut stems = a.stems.clone();
             let mut ids = vec![(format!("a{}", a.session_id), a.started_at)];
             let roblox = k == "roblox";
             if roblox {
-                names = vec!["sober".into(), "roblox".into()];
+                names = vec!["roblox".into()];
+                stems = vec!["sober".into(), "roblox".into()];
                 if let Some(e) = &self.exp {
                     ids.push((format!("r{}", e.id), e.started_at));
                 }
             }
-            groups.push(Group { pids: &a.pids, names, roblox, started_at: a.started_at });
-            sids.push((k.clone(), ids));
+            groups.push(Group { pids: &a.pids, exclude: &self.scanner.stub_pids, stems, names, roblox, started_at: a.started_at });
+            sids.push((k.clone(), ids, a.runtime.clone()));
         }
         let samples = sampler.sample(&groups);
         drop(groups);
-        for ((key, ids), s) in sids.into_iter().zip(samples) {
+        let mango_sys = std::mem::take(&mut sampler.last_sys);
+        for (gi, ((key, ids, runtime), s)) in sids.into_iter().zip(samples).enumerate() {
             let mut avg = None;
-            for (sid, started) in ids {
+            let mut p1 = None;
+            for (sid, started) in &ids {
                 let t = self
                     .tracks
                     .entry(sid.clone())
-                    .or_insert_with(|| Track::open(&self.db, sid.clone(), started, sample_secs));
+                    .or_insert_with(|| Track::open(&self.db, sid.clone(), *started, sample_secs));
                 t.add(at, &s);
                 if sid.starts_with('a') || avg.is_none() {
-                    avg = t.summary().avg_fps;
+                    let sum = t.summary();
+                    avg = sum.avg_fps;
+                    p1 = sum.p1_low_fps;
+                }
+                // Patch tags: driver, kernel and runtime, once per session (again when
+                // MangoHud's log header adds a driver NVML could not give).
+                let stage = self.env_stage.get(sid).copied().unwrap_or(0);
+                let msys = mango_sys.get(&gi);
+                let want = if msys.is_some() { 2 } else { 1 };
+                if stage < want {
+                    let mut env = self.sampler.as_mut().map(|x| x.env()).unwrap_or_default();
+                    env.runtime = runtime.clone();
+                    if let Some(m) = msys {
+                        env.gpu_driver = env.gpu_driver.or(m.driver.clone());
+                        env.gpu_name = env.gpu_name.or(m.gpu.clone());
+                        env.kernel = env.kernel.or(m.kernel.clone());
+                    }
+                    log_err(telemetry::record_env(&self.db, sid, &env), "record session environment");
+                    self.env_stage.insert(sid.clone(), want);
                 }
             }
+            let h = s.hw;
             self.live_perf.insert(
                 key,
                 LivePerf {
@@ -364,6 +559,18 @@ impl Daemon {
                     vram_mb: s.vram_mb,
                     vram_total_mb: s.vram_total_mb,
                     avg_fps: avg,
+                    p1_low_fps: p1,
+                    frametime_ms: s.frametime_ms,
+                    loading: s.loading,
+                    hw_source: s.hw_source.map(str::to_string),
+                    cpu_mhz: h[0],
+                    cpu_temp: h[1],
+                    cpu_w: h[2],
+                    gpu_mhz: h[3],
+                    gpu_mem_mhz: h[4],
+                    gpu_temp: h[5],
+                    gpu_w: h[6],
+                    sys_ram_pct: h[7],
                 },
             );
         }
@@ -510,7 +717,9 @@ impl Daemon {
                     self.refresh_exp_meta();
                     eprintln!("pb-track: place {place_id} is \"{name}\"");
                     // New game: fetch its artwork soon.
-                    crate::media::spawn_refresh(self.cfg.clone());
+                    if self.cfg.ui.auto_fetch_art {
+                        crate::media::spawn_refresh(self.cfg.clone());
+                    }
                 }
                 self.write_state(true);
             }
@@ -535,18 +744,23 @@ impl Daemon {
         }
     }
 
-    fn write_state(&self, running: bool) {
+    fn write_state(&mut self, running: bool) {
+        self.state_dirty = false;
+        self.last_state = Instant::now();
         let mut games: Vec<LiveGame> = self
             .active
             .iter()
             .map(|(k, a)| LiveGame {
                 key: k.clone(),
-                name: self.cfg.display_name(k, &a.raw_name),
+                name: self.cfg.display_name_t(k, &a.raw_name, a.title.as_deref()),
                 kind: a.kind.as_str().to_string(),
                 launcher: a.launcher.clone(),
                 runner: a.runner.clone(),
                 started_at: a.started_at,
                 perf: self.live_perf.get(k).cloned(),
+                source: (!a.source.is_empty()).then(|| a.source.clone()),
+                runtime: a.runtime.clone(),
+                pids: a.pids.clone(),
             })
             .collect();
         games.sort_by_key(|g| g.started_at);
@@ -554,7 +768,12 @@ impl Daemon {
             pid: std::process::id(),
             started_at: self.started_at,
             updated_at: now(),
-            poll_interval_secs: self.cfg.poll_interval_secs,
+            poll_interval_secs: self.cfg.poll_ms().div_ceil(1000).max(1),
+            poll_interval_ms: self.cfg.poll_ms(),
+            config_mtime: self
+                .cfg_mtime
+                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                .map(|d| d.as_secs() as i64),
             running,
             games,
             roblox: self.exp.as_ref().map(|e| LiveExperience {
@@ -595,6 +814,13 @@ pub async fn run() -> Result<()> {
     let db = Db::open()?;
     db.close_orphans()?;
     log_err(telemetry::prune_orphans(&db), "telemetry cleanup");
+    carry_stub_aliases(&db, &cfg);
+    if let Some((n, secs)) = log_err(crate::stores::import_playtime(&db, &cfg), "store playtime import") {
+        if n > 0 {
+            eprintln!("pb-track: {n} Heroic/Lutris game(s) with {} of earlier playtime", crate::util::fmt_duration(secs));
+        }
+    }
+    let cfg = Config::load_or_create().unwrap_or(cfg);
 
     let web_url = if cfg.web.enabled {
         match crate::web::spawn(&cfg).await {
@@ -647,12 +873,20 @@ pub async fn run() -> Result<()> {
         sampler: None,
         tracks: HashMap::new(),
         live_perf: HashMap::new(),
+        merges: HashMap::new(),
+        last_merges: 0,
+        recorded: HashSet::new(),
+        // First ingestion pass shortly after start.
+        last_ingest: start - 3600 + 15,
+        last_state: Instant::now(),
+        state_dirty: true,
+        env_stage: HashMap::new(),
     };
     eprintln!(
-        "pb-track {} daemon started (poll {}s, exclude_steam = {}, hop merge {}s, tz {})",
+        "pb-track {} daemon started (poll {} ms, steam {}, hop merge {}s, tz {})",
         env!("CARGO_PKG_VERSION"),
-        d.cfg.poll_interval_secs,
-        d.cfg.exclude_steam,
+        d.cfg.poll_ms(),
+        if d.cfg.steam_enabled() { "on" } else { "off" },
         d.cfg.hop_merge_secs,
         d.cfg.timezone
     );
@@ -674,8 +908,8 @@ pub async fn run() -> Result<()> {
     }
     d.write_state(true);
 
-    let mut period = d.cfg.poll_interval_secs;
-    let mut interval = tokio::time::interval(Duration::from_secs(period));
+    let mut period = d.cfg.poll_ms();
+    let mut interval = tokio::time::interval(Duration::from_millis(period));
     interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     interval.tick().await; // first tick fires immediately; we already ticked
     let mut sample_period = d.cfg.telemetry.sample_secs;
@@ -689,11 +923,12 @@ pub async fn run() -> Result<()> {
         tokio::select! {
             _ = interval.tick() => {
                 d.tick();
-                if d.cfg.poll_interval_secs != period {
-                    period = d.cfg.poll_interval_secs;
+                if d.cfg.poll_ms() != period {
+                    period = d.cfg.poll_ms();
+                    eprintln!("pb-track: polling every {period} ms");
                     interval = tokio::time::interval_at(
-                        tokio::time::Instant::now() + Duration::from_secs(period),
-                        Duration::from_secs(period),
+                        tokio::time::Instant::now() + Duration::from_millis(period),
+                        Duration::from_millis(period),
                     );
                     interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
                 }
@@ -724,4 +959,21 @@ pub async fn run() -> Result<()> {
     eprintln!("pb-track: shutting down, closing open sessions");
     d.shutdown();
     Ok(())
+}
+
+/// An alias set for a stub (e.g. "FortniteLauncher.exe" = "Fortnite") now also
+/// names the real binary its history moved to.
+fn carry_stub_aliases(db: &Db, cfg: &Config) {
+    let Ok(merges) = db.app_merges() else { return };
+    for (from, to) in merges {
+        let (Ok(Some((fr, _))), Ok(Some((tr, _)))) = (db.game_names(&from), db.game_names(&to)) else { continue };
+        if !crate::config::is_stub(&fr) || crate::config::is_stub(&tr) {
+            continue;
+        }
+        if let (Some(a), None) = (cfg.alias(&from, &fr), cfg.alias(&to, &tr)) {
+            if log_err(crate::config::set_alias(&tr, a), "copy alias").is_some() {
+                eprintln!("pb-track: {tr} is now also called \"{a}\"");
+            }
+        }
+    }
 }

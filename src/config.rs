@@ -16,7 +16,7 @@ enabled = true
 # (30-second buckets once a session passes two hours).
 sample_secs = 2
 # Where MangoHud writes CSV logs (MangoHud.conf: output_folder=..., autostart_log=1).
-# Several directories can be separated with ":". Empty = ~/mangohud_logs,
+# Several directories can be separated with ":". Empty = ~/mangohud, ~/mangohud_logs,
 # ~/.local/share/MangoHud and ~/Documents/MangoHud.
 mangohud_log_dir = ""
 # NVIDIA GPU index for NVML (libnvidia-ml.so.1 is loaded at runtime if present).
@@ -29,9 +29,74 @@ const THEME_BLOCK: &str = r#"
 wal_colors_path = ""
 "#;
 
+const DAEMON_BLOCK: &str = r#"
+[daemon]
+# How often (milliseconds) to scan /proc for running games: 250, 500, 1000, 2000 or 5000.
+# Replaces the older top-level poll_interval_secs.
+poll_interval_ms = 1000
+"#;
+const SOURCES_BLOCK: &str = r#"
+[sources]
+# Which kinds of games are detected. Steam defaults to off when exclude_steam = true.
+# steam = false
+wine = true           # Wine/Proton games outside Steam (EA, Ubisoft, Battle.net, Bottles, umu…)
+epic = true           # Epic titles (-epicapp=…, Heroic/Legendary, EGL manifests)
+heroic_lutris = true  # Non-Epic games started by Heroic or Lutris (GOG, sideloaded, native)
+flatpak_sober = true  # Flatpak apps and Roblox through Sober
+native = true         # Native Linux games (native_games list, launcher-started binaries)
+"#;
+const METRICS_BLOCK: &str = r#"
+[metrics]
+# What the dashboard shows. Data is still recorded when a metric is hidden.
+live_fps = true
+avg_fps = true
+median_fps = true
+high_fps = true
+p1_low = true
+p01_low = true
+frametime = true
+session_chart = true
+cpu_pct = true
+cpu_mhz = true
+cpu_temp = true
+cpu_power = true
+gpu_pct = true
+gpu_mhz = true
+gpu_temp = true
+gpu_power = true
+game_ram = true
+sys_ram = true
+vram = true
+patch_badges = true
+"#;
+const MANGOHUD_BLOCK: &str = r#"
+[mangohud]
+# Finished MangoHud CSV logs are ingested into SQLite every this many seconds.
+ingest_interval_secs = 30
+# Drop loading-screen stalls (FPS below min_fps or frame time above max_frametime_ms)
+# and the first/last trim_secs of every log from FPS statistics.
+filter_loading = true
+min_fps = 10.0
+max_frametime_ms = 250.0
+trim_secs = 10
+# Delete CSV logs once they are ingested into SQLite AND older than retention_hours (minimum 24).
+auto_cleanup = false
+retention_hours = 24
+# Used by the MangoHud.conf helper in Settings.
+log_interval_ms = 100
+invisible = true
+"#;
+const UI_BLOCK: &str = r#"
+[ui]
+# Custom dashboard title (empty = "pb-track").
+title = ""
+# Fetch cover art and icons automatically in the background.
+auto_fetch_art = true
+"#;
+
 pub const DEFAULT_CONFIG: &str = r#"# pb-track configuration. The daemon reloads this file automatically.
 
-# How often (seconds) to scan /proc for running games.
+# Older setting, used only when there is no [daemon] poll_interval_ms.
 poll_interval_secs = 5
 
 # Skip games that Steam already tracks (Steam games, Proton games launched by Steam).
@@ -97,7 +162,7 @@ enabled = true
 # (30-second buckets once a session passes two hours).
 sample_secs = 2
 # Where MangoHud writes CSV logs (MangoHud.conf: output_folder=..., autostart_log=1).
-# Several directories can be separated with ":". Empty = ~/mangohud_logs,
+# Several directories can be separated with ":". Empty = ~/mangohud, ~/mangohud_logs,
 # ~/.local/share/MangoHud and ~/Documents/MangoHud.
 mangohud_log_dir = ""
 # NVIDIA GPU index for NVML (libnvidia-ml.so.1 is loaded at runtime if present).
@@ -107,7 +172,95 @@ gpu_index = 0
 # Pywal colors for the dashboard. Empty = $XDG_CACHE_HOME/wal/colors.json
 # (or ~/.cache/wal/colors.json). Missing or invalid → the default dark palette.
 wal_colors_path = ""
+
+[daemon]
+# How often (milliseconds) to scan /proc for running games: 250, 500, 1000, 2000 or 5000.
+poll_interval_ms = 1000
+
+[sources]
+# Which kinds of games are detected. Steam defaults to off when exclude_steam = true.
+# steam = false
+wine = true           # Wine/Proton games outside Steam (EA, Ubisoft, Battle.net, Bottles, umu…)
+epic = true           # Epic titles (-epicapp=…, Heroic/Legendary, EGL manifests)
+heroic_lutris = true  # Non-Epic games started by Heroic or Lutris (GOG, sideloaded, native)
+flatpak_sober = true  # Flatpak apps and Roblox through Sober
+native = true         # Native Linux games (native_games list, launcher-started binaries)
+
+[metrics]
+# What the dashboard shows. Data is still recorded when a metric is hidden.
+live_fps = true
+avg_fps = true
+median_fps = true
+high_fps = true
+p1_low = true
+p01_low = true
+frametime = true
+session_chart = true
+cpu_pct = true
+cpu_mhz = true
+cpu_temp = true
+cpu_power = true
+gpu_pct = true
+gpu_mhz = true
+gpu_temp = true
+gpu_power = true
+game_ram = true
+sys_ram = true
+vram = true
+patch_badges = true
+
+[mangohud]
+# Finished MangoHud CSV logs are ingested into SQLite every this many seconds.
+ingest_interval_secs = 30
+# Drop loading-screen stalls (FPS below min_fps or frame time above max_frametime_ms)
+# and the first/last trim_secs of every log from FPS statistics.
+filter_loading = true
+min_fps = 10.0
+max_frametime_ms = 250.0
+trim_secs = 10
+# Delete CSV logs once they are ingested into SQLite AND older than retention_hours (minimum 24).
+auto_cleanup = false
+retention_hours = 24
+# Used by the MangoHud.conf helper in Settings.
+log_interval_ms = 100
+invisible = true
+
+[ui]
+# Custom dashboard title (empty = "pb-track").
+title = ""
+# Fetch cover art and icons automatically in the background.
+auto_fetch_art = true
 "#;
+
+/// Anti-cheat wrappers, bootstrappers and crash reporters that start or sit next
+/// to the real game binary. Never tracked as a game, never sampled for CPU/RAM.
+pub const STUB_PATTERNS: &[&str] = &[
+    "FortniteLauncher.exe", "FortniteBootstrapper.exe", "*_EAC_EOS.exe", "*_EAC.exe", "*_BE.exe",
+    "CrashReportClient.exe", "UnityCrashHandler*.exe", "EOSBootstrapper*.exe", "start_protected_game.exe",
+];
+
+/// Is this executable an anti-cheat / bootstrap stub?
+pub fn is_stub(raw: &str) -> bool {
+    let l = raw.to_lowercase();
+    STUB_PATTERNS.iter().any(|p| glob_match(&p.to_lowercase(), &l))
+}
+
+/// The real game binary a stub stands in for, when it can be worked out from the name.
+pub fn stub_target(raw: &str) -> Option<String> {
+    let l = raw.to_lowercase();
+    if l == "fortnitelauncher.exe" || l == "fortnitebootstrapper.exe" {
+        return Some("FortniteClient-Win64-Shipping.exe".into());
+    }
+    for suf in ["_eac_eos.exe", "_eac.exe", "_be.exe"] {
+        if l.ends_with(suf) && l.len() > suf.len() {
+            return Some(format!("{}.exe", &raw[..raw.len() - suf.len()]));
+        }
+    }
+    None
+}
+
+/// Friendly names for well-known binaries that have no store title.
+const KNOWN_NAMES: &[(&str, &str)] = &[("fortniteclient-win64-shipping.exe", "Fortnite")];
 
 /// Launchers, Wine/Proton plumbing and helpers that are never games.
 pub const BUILTIN_IGNORES: &[&str] = &[
@@ -167,6 +320,98 @@ pub struct Config {
     pub backup: BackupConfig,
     pub telemetry: TelemetryConfig,
     pub theme: ThemeConfig,
+    pub daemon: DaemonConfig,
+    pub sources: SourcesConfig,
+    pub metrics: MetricsConfig,
+    pub mangohud: MangohudConfig,
+    pub ui: UiConfig,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default)]
+#[derive(Default)]
+pub struct DaemonConfig {
+    /// None in configs written before v4: poll_interval_secs applies then.
+    pub poll_interval_ms: Option<u64>,
+}
+
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default)]
+pub struct SourcesConfig {
+    pub steam: Option<bool>,
+    pub wine: bool,
+    pub epic: bool,
+    pub heroic_lutris: bool,
+    pub flatpak_sober: bool,
+    pub native: bool,
+}
+
+impl Default for SourcesConfig {
+    fn default() -> Self {
+        SourcesConfig { steam: None, wine: true, epic: true, heroic_lutris: true, flatpak_sober: true, native: true }
+    }
+}
+
+macro_rules! metrics {
+    ($($f:ident),* $(,)?) => {
+        #[derive(Debug, Clone, Deserialize, serde::Serialize)]
+        #[serde(default)]
+        pub struct MetricsConfig { $(pub $f: bool,)* }
+        impl Default for MetricsConfig {
+            fn default() -> Self { MetricsConfig { $($f: true,)* } }
+        }
+        impl MetricsConfig {
+            pub const NAMES: &'static [&'static str] = &[$(stringify!($f),)*];
+        }
+    };
+}
+metrics!(
+    live_fps, avg_fps, median_fps, high_fps, p1_low, p01_low, frametime, session_chart, cpu_pct, cpu_mhz,
+    cpu_temp, cpu_power, gpu_pct, gpu_mhz, gpu_temp, gpu_power, game_ram, sys_ram, vram, patch_badges,
+);
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default)]
+pub struct MangohudConfig {
+    pub ingest_interval_secs: u64,
+    pub filter_loading: bool,
+    pub min_fps: f64,
+    pub max_frametime_ms: f64,
+    pub trim_secs: f64,
+    pub auto_cleanup: bool,
+    pub retention_hours: u64,
+    pub log_interval_ms: u64,
+    pub invisible: bool,
+}
+
+impl Default for MangohudConfig {
+    fn default() -> Self {
+        MangohudConfig {
+            ingest_interval_secs: 30,
+            filter_loading: true,
+            min_fps: 10.0,
+            max_frametime_ms: 250.0,
+            trim_secs: 10.0,
+            auto_cleanup: false,
+            retention_hours: 24,
+            log_interval_ms: 100,
+            invisible: true,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default)]
+pub struct UiConfig {
+    pub title: String,
+    pub auto_fetch_art: bool,
+}
+
+impl Default for UiConfig {
+    fn default() -> Self {
+        UiConfig { title: String::new(), auto_fetch_art: true }
+    }
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -253,6 +498,11 @@ impl Default for Config {
             backup: BackupConfig::default(),
             telemetry: TelemetryConfig::default(),
             theme: ThemeConfig::default(),
+            daemon: DaemonConfig::default(),
+            sources: SourcesConfig::default(),
+            metrics: MetricsConfig::default(),
+            mangohud: MangohudConfig::default(),
+            ui: UiConfig::default(),
         }
     }
 }
@@ -291,7 +541,44 @@ impl Config {
         cfg.poll_interval_secs = cfg.poll_interval_secs.clamp(1, 300);
         cfg.hop_merge_secs = cfg.hop_merge_secs.clamp(0, 3600);
         cfg.telemetry.sample_secs = cfg.telemetry.sample_secs.clamp(1, 60);
+        cfg.daemon.poll_interval_ms = cfg.daemon.poll_interval_ms.map(|v| v.clamp(250, 5000));
+        cfg.min_session_secs = cfg.min_session_secs.clamp(0, 3600);
+        let m = &mut cfg.mangohud;
+        m.ingest_interval_secs = m.ingest_interval_secs.clamp(5, 3600);
+        m.retention_hours = m.retention_hours.max(24);
+        m.trim_secs = m.trim_secs.clamp(0.0, 300.0);
+        m.min_fps = m.min_fps.clamp(0.0, 1000.0);
+        m.max_frametime_ms = m.max_frametime_ms.clamp(10.0, 10_000.0);
+        m.log_interval_ms = m.log_interval_ms.clamp(10, 10_000);
         Ok(cfg)
+    }
+
+    /// Effective /proc poll interval in milliseconds.
+    pub fn poll_ms(&self) -> u64 {
+        self.daemon.poll_interval_ms.unwrap_or(self.poll_interval_secs * 1000).clamp(250, 300_000)
+    }
+
+    /// Steam games are tracked (sources.steam, else !exclude_steam).
+    pub fn steam_enabled(&self) -> bool {
+        self.sources.steam.unwrap_or(!self.exclude_steam)
+    }
+
+    /// Is a detection source turned on?
+    pub fn source_enabled(&self, source: &str) -> bool {
+        match source {
+            "steam" => self.steam_enabled(),
+            "wine" => self.sources.wine,
+            "epic" => self.sources.epic,
+            "heroic_lutris" => self.sources.heroic_lutris,
+            "flatpak_sober" => self.sources.flatpak_sober,
+            "native" => self.sources.native,
+            _ => true,
+        }
+    }
+
+    pub fn title(&self) -> &str {
+        let t = self.ui.title.trim();
+        if t.is_empty() { "pb-track" } else { t }
     }
 
     /// The configured time zone (falls back to Europe/Stockholm if the name is unknown).
@@ -330,14 +617,33 @@ impl Config {
 
     /// Human-friendly name for a game: alias, else a cleaned-up raw name.
     pub fn display_name(&self, key: &str, raw: &str) -> String {
+        self.display_name_t(key, raw, None)
+    }
+
+    /// Alias, else a store title (Steam/Epic/Heroic/Lutris), else a cleaned-up raw name.
+    pub fn display_name_t(&self, key: &str, raw: &str, title: Option<&str>) -> String {
         if let Some(a) = self.alias(key, raw) {
             return a.to_string();
         }
         if key == "roblox" {
             return "Roblox".to_string();
         }
-        if raw.to_lowercase().ends_with(".exe") {
-            return stem(raw);
+        if let Some(t) = title.map(str::trim).filter(|t| !t.is_empty()) {
+            return t.to_string();
+        }
+        let rl = raw.to_lowercase();
+        if let Some((_, n)) = KNOWN_NAMES.iter().find(|(k, _)| *k == rl) {
+            return n.to_string();
+        }
+        if rl.ends_with(".exe") {
+            let st = stem(raw);
+            // Unreal Engine: "Game-Win64-Shipping" → "Game".
+            for suf in ["-Win64-Shipping", "-WinGDK-Shipping", "-Shipping"] {
+                if st.len() > suf.len() && st.to_lowercase().ends_with(&suf.to_lowercase()) {
+                    return st[..st.len() - suf.len()].to_string();
+                }
+            }
+            return st;
         }
         raw.to_string()
     }
@@ -375,6 +681,17 @@ fn add_missing_sections(path: &Path) {
     if !has("[theme]") {
         extra.push_str(THEME_BLOCK);
     }
+    for (name, block) in [
+        ("[daemon]", DAEMON_BLOCK),
+        ("[sources]", SOURCES_BLOCK),
+        ("[metrics]", METRICS_BLOCK),
+        ("[mangohud]", MANGOHUD_BLOCK),
+        ("[ui]", UI_BLOCK),
+    ] {
+        if !has(name) {
+            extra.push_str(block);
+        }
+    }
     if extra.is_empty() {
         return;
     }
@@ -390,7 +707,7 @@ fn add_missing_sections(path: &Path) {
 
 // ---------- comment-preserving edits ----------
 
-fn edit_doc(f: impl FnOnce(&mut toml_edit::DocumentMut) -> bool) -> Result<bool> {
+pub fn edit_doc(f: impl FnOnce(&mut toml_edit::DocumentMut) -> bool) -> Result<bool> {
     // Make sure the file exists with defaults first.
     Config::load_or_create()?;
     let path = config_path();
@@ -406,7 +723,7 @@ fn edit_doc(f: impl FnOnce(&mut toml_edit::DocumentMut) -> bool) -> Result<bool>
     Ok(changed)
 }
 
-fn ensure_table<'a>(doc: &'a mut toml_edit::DocumentMut, name: &str) -> &'a mut toml_edit::Table {
+pub fn ensure_table<'a>(doc: &'a mut toml_edit::DocumentMut, name: &str) -> &'a mut toml_edit::Table {
     if !doc.contains_table(name) {
         doc[name] = toml_edit::table();
     }

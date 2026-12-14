@@ -120,6 +120,12 @@ pub fn default_vars() -> BTreeMap<String, String> {
         ("--series-cpu", "#ff8a3d"),
         ("--series-ram", "#38c4f5"),
         ("--series-vram", "#a98bfa"),
+        ("--series-ft", "#ffd166"),
+        ("--series-gtemp", "#ff6b6b"),
+        ("--series-ctemp", "#f78fb3"),
+        ("--series-sysram", "#5ec8c8"),
+        ("--c-epic", "#d6d9e0"),
+        ("--c-gog", "#b57bff"),
         ("--c-roblox", "#f2546b"),
         ("--c-ea", "#ff8a3d"),
         ("--c-ubisoft", "#4c8dff"),
@@ -197,6 +203,12 @@ pub fn from_wal_json(text: &str) -> Result<(BTreeMap<String, String>, Option<Str
     set("--series-cpu", pick(3).hex());
     set("--series-ram", pick(6).hex());
     set("--series-vram", pick(5).hex());
+    set("--series-ft", pick(3).mix(&fg, 0.35).hex());
+    set("--series-gtemp", pick(1).hex());
+    set("--series-ctemp", pick(1).mix(&fg, 0.35).hex());
+    set("--series-sysram", pick(6).mix(&fg, 0.3).hex());
+    set("--c-epic", fg.mix(&bg, 0.15).hex());
+    set("--c-gog", pick(5).mix(&fg, 0.25).hex());
     set("--c-roblox", pick(1).hex());
     set("--c-ea", pick(3).hex());
     set("--c-ubisoft", pick(4).hex());

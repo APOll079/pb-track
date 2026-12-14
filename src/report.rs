@@ -31,6 +31,7 @@ pub struct Entry {
     pub raw_name: Option<String>,
     pub exe_path: Option<String>,
     pub merged_from: Vec<String>,
+    pub source: Option<String>,
     pub ignored: bool,
     pub hidden: bool,
     pub icon: String,
@@ -60,6 +61,8 @@ pub struct Model {
     pub baseline_rows: Vec<(String, i64, i64)>,
     /// Telemetry summaries by session id.
     pub perf: HashMap<String, crate::telemetry::PerfSummary>,
+    /// Driver / kernel / runtime tags by session id.
+    pub envs: HashMap<String, crate::telemetry::Env>,
 }
 
 #[derive(Default, Clone, Debug)]
@@ -92,6 +95,8 @@ pub fn launcher_label(l: &str) -> &'static str {
         "ubisoft" => "Ubisoft",
         "battlenet" => "Battle.net",
         "steam" => "Steam",
+        "epic" => "Epic",
+        "gog" => "GOG",
         "native" => "Native",
         _ => "Wine",
     }
@@ -113,7 +118,7 @@ impl Model {
             if g.key == "roblox" || merges.contains_key(&g.key) {
                 continue;
             }
-            let name = cfg.display_name(&g.key, &g.raw_name);
+            let name = cfg.display_name_t(&g.key, &g.raw_name, g.title.as_deref());
             entries.push(Entry {
                 icon: media::url_for(&g.key, &name, Kind::Icon),
                 banner: media::url_for(&g.key, &name, Kind::Banner),
@@ -129,6 +134,7 @@ impl Model {
                 raw_name: Some(g.raw_name.clone()),
                 exe_path: g.exe_path.clone(),
                 merged_from: merged_from.remove(&g.key).unwrap_or_default(),
+                source: g.source.clone(),
                 ignored: cfg.is_user_ignored(&g.key, &g.raw_name),
                 hidden: false,
                 first_seen: g.first_seen,
@@ -159,6 +165,7 @@ impl Model {
                 raw_name: None,
                 exe_path: None,
                 merged_from: vec![],
+                source: Some("flatpak_sober".into()),
                 ignored: false,
                 hidden: g.hidden,
                 first_seen: 0,
@@ -202,8 +209,16 @@ impl Model {
                 baseline_rows.push((id, p, secs));
             }
         }
+        // Heroic / Lutris playtime from before pb-track (net of tracked time).
+        for (key, _src, secs) in db.app_baseline_rows()? {
+            let id = merges.get(&key).cloned().unwrap_or(key);
+            if idx.contains_key(&id) {
+                *baseline.entry(id).or_insert(0) += secs;
+            }
+        }
         let perf = crate::telemetry::all_summaries(db).unwrap_or_default();
-        Ok(Model { tz, now, entries, idx, sessions, baseline, baseline_rows, perf })
+        let envs = crate::telemetry::all_envs(db).unwrap_or_default();
+        Ok(Model { tz, now, entries, idx, sessions, baseline, baseline_rows, perf, envs })
     }
 
     pub fn entry(&self, id: &str) -> Option<&Entry> {
@@ -251,6 +266,7 @@ impl Model {
             "icon": e.icon, "banner": e.banner, "has_art": e.has_art,
             "roblox_url": e.roblox_url, "secondary_url": e.secondary_url, "place_ids": e.place_ids,
             "raw_name": e.raw_name, "exe_path": e.exe_path, "merged_from": e.merged_from,
+            "source": e.source,
             "ignored": e.ignored, "hidden": e.hidden,
             "total_secs": total, "tracked_secs": t.tracked, "baseline_secs": t.baseline,
             "sessions": t.sessions,
@@ -340,7 +356,101 @@ impl Model {
             "time_range": range, "date_label": date,
             "start_local": tz::fmt_local(self.tz, s.start, "%Y-%m-%d %H:%M"),
             "perf": self.perf.get(&s.id),
+            "env": self.envs.get(&s.id),
         })
+    }
+
+    /// Lifetime performance of a game, its driver/runtime groups and a
+    /// baseline-vs-recent comparison.
+    pub fn game_perf(&self, id: &str) -> Value {
+        use crate::telemetry::{Env, PerfSummary};
+        // Oldest first, only sessions with FPS data.
+        let mut rows: Vec<(&Sess, &PerfSummary, Option<&Env>)> = self
+            .sessions
+            .iter()
+            .filter(|s| s.game == id || (id == "roblox" && s.game.starts_with("rbx:")))
+            .filter_map(|s| self.perf.get(&s.id).map(|p| (s, p, self.envs.get(&s.id))))
+            .collect();
+        rows.sort_by_key(|(s, _, _)| s.start);
+        let all: Vec<&PerfSummary> = rows.iter().map(|r| r.1).collect();
+        let lifetime = agg_perf(&all);
+        let env_key = |e: Option<&Env>| -> (String, String) {
+            (
+                e.and_then(|e| e.gpu_driver.clone()).unwrap_or_else(|| "unknown driver".into()),
+                e.and_then(|e| e.runtime.clone()).unwrap_or_else(|| "unknown runtime".into()),
+            )
+        };
+        // Driver / runtime groups, in the order they were first used.
+        let mut groups: Vec<((String, String), Vec<usize>)> = Vec::new();
+        for (i, (_, p, e)) in rows.iter().enumerate() {
+            if p.avg_fps.is_none() {
+                continue;
+            }
+            let k = env_key(*e);
+            match groups.iter_mut().find(|g| g.0 == k) {
+                Some(g) => g.1.push(i),
+                None => groups.push((k, vec![i])),
+            }
+        }
+        let group_json: Vec<Value> = groups
+            .iter()
+            .map(|((drv, rt), idx)| {
+                let ps: Vec<&PerfSummary> = idx.iter().map(|&i| rows[i].1).collect();
+                let a = agg_perf(&ps);
+                json!({
+                    "driver": drv, "runtime": rt, "sessions": idx.len(),
+                    "kernel": idx.last().and_then(|&i| rows[i].2.and_then(|e| e.kernel.clone())),
+                    "avg_fps": a["avg_fps"], "p1_low_fps": a["p1_low_fps"], "frametime_avg_ms": a["frametime_avg_ms"],
+                    "first": tz::fmt_local(self.tz, rows[idx[0]].0.start, "%b %-d, %Y"),
+                    "last": tz::fmt_local(self.tz, rows[*idx.last().unwrap()].0.start, "%b %-d, %Y"),
+                })
+            })
+            .collect();
+        // Baseline vs recent: the current driver/runtime against the previous one;
+        // with a single setup, the latest sessions against the earlier ones.
+        let fps_idx: Vec<usize> = (0..rows.len()).filter(|&i| rows[i].1.avg_fps.is_some()).collect();
+        let mut delta = Value::Null;
+        if fps_idx.len() >= 2 {
+            let cur_key = env_key(rows[*fps_idx.last().unwrap()].2);
+            let cur: Vec<usize> = fps_idx.iter().copied().filter(|&i| env_key(rows[i].2) == cur_key).collect();
+            let prev_group = groups.iter().rev().find(|g| g.0 != cur_key);
+            let (base, recent, changed): (Vec<usize>, Vec<usize>, Vec<String>) = match prev_group {
+                Some((pk, pidx)) => {
+                    let mut ch = Vec::new();
+                    if pk.0 != cur_key.0 {
+                        ch.push(format!("Driver {} → {}", pk.0, cur_key.0));
+                    }
+                    if pk.1 != cur_key.1 {
+                        ch.push(format!("Runtime {} → {}", pk.1, cur_key.1));
+                    }
+                    (pidx.iter().rev().take(10).copied().collect(), cur.iter().rev().take(10).copied().collect(), ch)
+                }
+                None => {
+                    let n_recent = (fps_idx.len() / 2).clamp(1, 5);
+                    let (b, r) = fps_idx.split_at(fps_idx.len() - n_recent);
+                    (b.iter().rev().take(20).copied().collect(), r.to_vec(), vec![])
+                }
+            };
+            let pa = agg_perf(&base.iter().map(|&i| rows[i].1).collect::<Vec<_>>());
+            let pr = agg_perf(&recent.iter().map(|&i| rows[i].1).collect::<Vec<_>>());
+            let pct = |k: &str| -> Value {
+                match (pa[k].as_f64(), pr[k].as_f64()) {
+                    (Some(a), Some(b)) if a > 0.0 => json!(((b - a) / a * 1000.0).round() / 10.0),
+                    _ => Value::Null,
+                }
+            };
+            delta = json!({
+                "baseline": { "sessions": base.len(), "avg_fps": pa["avg_fps"], "p1_low_fps": pa["p1_low_fps"],
+                              "frametime_avg_ms": pa["frametime_avg_ms"], "driver": prev_group.map(|g| g.0.0.clone()),
+                              "runtime": prev_group.map(|g| g.0.1.clone()) },
+                "recent": { "sessions": recent.len(), "avg_fps": pr["avg_fps"], "p1_low_fps": pr["p1_low_fps"],
+                            "frametime_avg_ms": pr["frametime_avg_ms"], "driver": cur_key.0, "runtime": cur_key.1 },
+                "delta_pct": { "avg_fps": pct("avg_fps"), "p1_low_fps": pct("p1_low_fps"), "frametime_avg_ms": pct("frametime_avg_ms") },
+                "changed": changed,
+                "by_env": prev_group.is_some(),
+            });
+        }
+        json!({ "lifetime": lifetime, "env_groups": group_json, "delta": delta, "sessions_with_perf": rows.len() })
     }
 
     pub fn sessions_filtered(&self, game: Option<&str>, launcher: Option<&str>, from: Option<NaiveDate>, to: Option<NaiveDate>) -> Vec<&Sess> {
@@ -537,6 +647,7 @@ impl Model {
         let sess: Vec<Value> = self.sessions.iter().filter(|s| s.game == id).map(|s| self.session_json(s)).collect();
         v["session_list"] = json!(sess);
         v["insights"] = self.insights(None, Some(id));
+        v["perf"] = self.game_perf(id);
         v["first_played_label"] =
             json!(if t.first_played > 0 { Some(tz::fmt_local(self.tz, t.first_played, "%b %-d, %Y")) } else { None });
         Some(v)
@@ -563,6 +674,7 @@ impl Model {
                 "source": s.source, "start": tz::iso(self.tz, s.start), "end": tz::iso(self.tz, s.end),
                 "duration_secs": s.end - s.start, "open": s.open,
                 "perf": self.perf.get(&s.id),
+                "env": self.envs.get(&s.id),
             })).collect::<Vec<_>>(),
             "baseline": self.baseline_rows.iter().map(|(g, p, secs)| json!({
                 "game_id": g, "game": self.entry(g).map(|e| e.name.clone()),
@@ -580,14 +692,15 @@ impl Model {
             }
         }
         let mut o = String::from(
-            "id,game_id,game,launcher,source,start,end,duration_secs,avg_fps,min_fps,max_fps,p1_low_fps,avg_cpu_pct,avg_gpu_pct,peak_ram_mb,peak_vram_mb\n",
+            "id,game_id,game,launcher,source,start,end,duration_secs,avg_fps,min_fps,max_fps,p1_low_fps,avg_cpu_pct,avg_gpu_pct,peak_ram_mb,peak_vram_mb,median_fps,high_fps,p01_low_fps,frametime_avg_ms,frametime_p99_ms,gpu_driver,kernel,runtime\n",
         );
         let f = |v: Option<f64>| v.map(|x| x.to_string()).unwrap_or_default();
         for s in &self.sessions {
             let e = self.entry(&s.game);
             let p = self.perf.get(&s.id);
+            let env = self.envs.get(&s.id);
             o += &format!(
-                "{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{}\n",
+                "{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{}\n",
                 s.id,
                 q(&s.game),
                 q(&e.map(|e| e.name.clone()).unwrap_or_default()),
@@ -604,14 +717,63 @@ impl Model {
                 f(p.and_then(|p| p.avg_gpu_pct)),
                 f(p.and_then(|p| p.peak_ram_mb)),
                 f(p.and_then(|p| p.peak_vram_mb)),
+                f(p.and_then(|p| p.median_fps)),
+                f(p.and_then(|p| p.high_fps)),
+                f(p.and_then(|p| p.p01_low_fps)),
+                f(p.and_then(|p| p.frametime_avg_ms)),
+                f(p.and_then(|p| p.frametime_p99_ms)),
+                q(env.and_then(|e| e.gpu_driver.as_deref()).unwrap_or("")),
+                q(env.and_then(|e| e.kernel.as_deref()).unwrap_or("")),
+                q(env.and_then(|e| e.runtime.as_deref()).unwrap_or("")),
             );
         }
         for (g, p, secs) in &self.baseline_rows {
             let name = self.entry(g).map(|e| e.name.clone()).unwrap_or_default();
-            o += &format!("baseline-{p},{},{},roblox,{},,,{},,,,,,,,\n", q(g), q(&name), crate::catalog::BASELINE_SOURCE, secs);
+            o += &format!("baseline-{p},{},{},roblox,{},,,{},,,,,,,,,,,,,,,,\n", q(g), q(&name), crate::catalog::BASELINE_SOURCE, secs);
         }
         o
     }
+}
+
+/// Combine session summaries: FPS metrics weighted by FPS samples, hardware
+/// averages by samples, peaks as the maximum.
+pub fn agg_perf(list: &[&crate::telemetry::PerfSummary]) -> Value {
+    use crate::telemetry::PerfSummary;
+    let wavg = |f: &dyn Fn(&PerfSummary) -> Option<f64>, w: &dyn Fn(&PerfSummary) -> i64| -> Value {
+        let (mut a, mut n) = (0.0, 0.0);
+        for p in list {
+            if let Some(v) = f(p) {
+                let w = w(p).max(1) as f64;
+                a += v * w;
+                n += w;
+            }
+        }
+        if n > 0.0 { json!((a / n * 10.0).round() / 10.0) } else { Value::Null }
+    };
+    let max = |f: &dyn Fn(&PerfSummary) -> Option<f64>| -> Value {
+        list.iter().filter_map(|p| f(p)).reduce(f64::max).map(|v| json!(v)).unwrap_or(Value::Null)
+    };
+    let fw = |p: &PerfSummary| p.fps_sample_count;
+    let sw = |p: &PerfSummary| p.sample_count;
+    let mut v = json!({
+        "sessions": list.len(),
+        "avg_fps": wavg(&|p| p.avg_fps, &fw),
+        "median_fps": wavg(&|p| p.median_fps, &fw),
+        "high_fps": wavg(&|p| p.high_fps, &fw),
+        "p1_low_fps": wavg(&|p| p.p1_low_fps, &fw),
+        "p01_low_fps": wavg(&|p| p.p01_low_fps, &fw),
+        "frametime_avg_ms": wavg(&|p| p.frametime_avg_ms, &fw),
+        "frametime_p99_ms": wavg(&|p| p.frametime_p99_ms, &fw),
+        "avg_cpu_pct": wavg(&|p| p.avg_cpu_pct, &sw), "peak_cpu_pct": max(&|p| p.peak_cpu_pct),
+        "avg_gpu_pct": wavg(&|p| p.avg_gpu_pct, &sw), "peak_gpu_pct": max(&|p| p.peak_gpu_pct),
+        "avg_ram_mb": wavg(&|p| p.avg_ram_mb, &sw), "peak_ram_mb": max(&|p| p.peak_ram_mb),
+        "avg_vram_mb": wavg(&|p| p.avg_vram_mb, &sw), "peak_vram_mb": max(&|p| p.peak_vram_mb),
+    });
+    for (i, m) in crate::db::HW_METRICS.iter().enumerate() {
+        v[format!("avg_{m}")] = wavg(&|p| p.hw_avg[i], &sw);
+        v[format!("peak_{m}")] = max(&|p| p.hw_peak[i]);
+    }
+    v
 }
 
 /// A label for when someone mostly plays, from the busiest 3-hour window.

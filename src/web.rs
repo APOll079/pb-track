@@ -98,6 +98,14 @@ pub fn router(db: Db, port: u16) -> Router {
         .route("/api/games/ignore", post(api_ignore))
         .route("/api/games/merge", post(api_merge))
         .route("/api/games/{id}", get(api_game))
+        .route("/api/games/{id}/perf", get(api_game_perf))
+        .route("/api/settings", get(api_settings).post(api_settings_set).patch(api_settings_set))
+        .route("/api/settings/status", get(api_settings_status))
+        .route("/api/settings/export", get(api_settings_export))
+        .route("/api/settings/reset", post(api_settings_reset))
+        .route("/api/settings/mangohud/apply", post(api_mangohud_apply))
+        .route("/api/settings/mangohud/ingest", post(api_mangohud_ingest))
+        .route("/api/settings/stores/import", post(api_stores_import))
         .route("/api/games/{id}/media", post(api_upload))
         .route("/api/sessions", get(api_sessions))
         .route("/api/sessions/{id}", axum::routing::delete(api_delete_session))
@@ -185,10 +193,12 @@ async fn api_live(State(st): State<St>) -> Response {
                 continue;
             }
             let id = merges.get(&g.key).cloned().unwrap_or_else(|| g.key.clone());
-            let name = cfg.display_name(&g.key, &g.name);
+            // The daemon already resolved alias / store title for the canonical game.
+            let name = g.name.clone();
             items.push(json!({
                 "id": id, "name": name, "launcher": g.launcher,
                 "launcher_label": launcher_label(&g.launcher), "runner": g.runner,
+                "source": g.source, "runtime": g.runtime,
                 "icon": media::url_for(&id, &name, Kind::Icon),
                 "banner": media::url_for(&id, &name, Kind::Banner),
                 "started_at": g.started_at, "roblox_url": null, "in_menus": false,
@@ -211,6 +221,11 @@ async fn api_live(State(st): State<St>) -> Response {
         "items": items,
         "gpu_name": state.as_ref().and_then(|s| s.gpu_name.clone()),
         "theme_version": crate::theme::version(),
+        "poll_interval_ms": state.as_ref().map(|s| s.poll_interval_ms),
+        "daemon_config_mtime": state.as_ref().and_then(|s| s.config_mtime),
+        "config_mtime": crate::settings::config_mtime(),
+        "metrics": cfg.metrics,
+        "title": cfg.title(),
     }))
     .into_response()
 }
@@ -247,7 +262,9 @@ async fn api_telemetry(State(st): State<St>, Path(id): Path<String>) -> Response
         let (start, end) = db.session_bounds(&id)?.context("no such session")?;
         let summary = crate::telemetry::load_summary(&db, &id)?;
         let rows = crate::telemetry::timeline(&db, &id)?;
+        let env = crate::telemetry::load_env(&db, &id)?;
         Ok(json!({
+            "env": env,
             "id": id, "start": start, "end": end, "open": end.is_none(),
             "duration_secs": end.unwrap_or_else(crate::util::now) - start,
             "perf": summary,
@@ -590,5 +607,116 @@ mod tests {
         let at = resolve_split(STO, s, e, "00:30").unwrap();
         assert_eq!(at, STO.with_ymd_and_hms(2026, 12, 13, 0, 30, 0).unwrap().timestamp());
         assert!(resolve_split(STO, s, e, "12:00").is_none());
+    }
+}
+
+// ---------------- settings ----------------
+
+async fn api_game_perf(State(st): State<St>, Path(id): Path<String>) -> Response {
+    with_model(&st, |m| m.game_perf(&id))
+}
+
+fn settings_json() -> Response {
+    match Config::load_or_create() {
+        Ok(cfg) => {
+            let mut r = Json(crate::settings::view(&cfg)).into_response();
+            r.headers_mut().insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+            r
+        }
+        Err(e) => err(StatusCode::INTERNAL_SERVER_ERROR, format!("{e:#}")),
+    }
+}
+
+async fn api_settings() -> Response {
+    settings_json()
+}
+
+async fn api_settings_set(Json(b): Json<Value>) -> Response {
+    match crate::settings::apply(&b) {
+        Ok(changed) => match Config::load_or_create() {
+            Ok(cfg) => Json(json!({ "ok": true, "changed": changed, "settings": crate::settings::view(&cfg) })).into_response(),
+            Err(e) => bad(e),
+        },
+        Err(e) => bad(e),
+    }
+}
+
+async fn api_settings_status(State(st): State<St>) -> Response {
+    let cfg = Config::load_or_create().unwrap_or_default();
+    let now = crate::util::now();
+    let state = LiveState::read();
+    let systemd = crate::settings::systemd_status().await;
+    let db = st.db.lock().unwrap();
+    let db_bytes = std::fs::metadata(crate::db::db_path()).map(|m| m.len()).unwrap_or(0);
+    Json(json!({
+        "daemon": {
+            "running": state.as_ref().is_some_and(|s| s.is_live(now)),
+            "pid": state.as_ref().map(|s| s.pid),
+            "started_at": state.as_ref().map(|s| s.started_at),
+            "updated_at": state.as_ref().map(|s| s.updated_at),
+            "poll_interval_ms": state.as_ref().map(|s| s.poll_interval_ms),
+            "config_mtime": state.as_ref().and_then(|s| s.config_mtime),
+            "gpu_name": state.as_ref().and_then(|s| s.gpu_name.clone()),
+            "version": env!("CARGO_PKG_VERSION"),
+        },
+        "systemd": systemd,
+        "mangohud": crate::mango::conf_status(&cfg),
+        "storage": crate::settings::mango_storage(&db, &cfg),
+        "db_path": crate::db::db_path().display().to_string(),
+        "db_bytes": db_bytes,
+        "config_mtime": crate::settings::config_mtime(),
+    }))
+    .into_response()
+}
+
+async fn api_settings_export() -> Response {
+    match std::fs::read_to_string(crate::config::config_path()) {
+        Ok(t) => download(t, "application/toml; charset=utf-8", "pb-track-config.toml"),
+        Err(e) => err(StatusCode::NOT_FOUND, e),
+    }
+}
+
+async fn api_settings_reset() -> Response {
+    match crate::settings::reset() {
+        Ok(b) => {
+            let mut v = match Config::load_or_create() {
+                Ok(cfg) => crate::settings::view(&cfg),
+                Err(e) => return bad(e),
+            };
+            v["backup"] = json!(b.display().to_string());
+            Json(json!({ "ok": true, "backup": b.display().to_string(), "settings": v })).into_response()
+        }
+        Err(e) => bad(e),
+    }
+}
+
+async fn api_mangohud_apply() -> Response {
+    let cfg = Config::load_or_create().unwrap_or_default();
+    match crate::mango::apply_conf(&cfg) {
+        Ok(b) => Json(json!({ "ok": true, "backup": b.map(|p| p.display().to_string()), "status": crate::mango::conf_status(&cfg) })).into_response(),
+        Err(e) => bad(e),
+    }
+}
+
+async fn api_mangohud_ingest(State(st): State<St>) -> Response {
+    let cfg = Config::load_or_create().unwrap_or_default();
+    let db = st.db.lock().unwrap();
+    let r = (|| -> Result<Value> {
+        let mut rep = crate::mango::ingest(&db, &cfg)?;
+        rep.deleted = crate::mango::cleanup(&db, &cfg)?;
+        Ok(json!({ "ok": true, "report": rep, "storage": crate::settings::mango_storage(&db, &cfg) }))
+    })();
+    match r {
+        Ok(v) => Json(v).into_response(),
+        Err(e) => bad(e),
+    }
+}
+
+async fn api_stores_import(State(st): State<St>) -> Response {
+    let cfg = Config::load_or_create().unwrap_or_default();
+    let db = st.db.lock().unwrap();
+    match crate::stores::import_playtime(&db, &cfg) {
+        Ok((n, secs)) => Json(json!({ "ok": true, "games": n, "seconds": secs })).into_response(),
+        Err(e) => bad(e),
     }
 }

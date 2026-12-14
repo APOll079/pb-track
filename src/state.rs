@@ -20,6 +20,11 @@ pub struct LiveState {
     pub web_url: Option<String>,
     #[serde(default)]
     pub gpu_name: Option<String>,
+    #[serde(default)]
+    pub poll_interval_ms: u64,
+    /// mtime (unix seconds) of the config.toml the daemon has loaded.
+    #[serde(default)]
+    pub config_mtime: Option<i64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -34,6 +39,12 @@ pub struct LiveGame {
     pub started_at: i64,
     #[serde(default)]
     pub perf: Option<LivePerf>,
+    #[serde(default)]
+    pub source: Option<String>,
+    #[serde(default)]
+    pub runtime: Option<String>,
+    #[serde(default)]
+    pub pids: Vec<u32>,
 }
 
 /// The latest telemetry sample of a running game.
@@ -49,6 +60,30 @@ pub struct LivePerf {
     pub vram_mb: Option<f64>,
     pub vram_total_mb: Option<f64>,
     pub avg_fps: Option<f64>,
+    #[serde(default)]
+    pub p1_low_fps: Option<f64>,
+    #[serde(default)]
+    pub frametime_ms: Option<f64>,
+    #[serde(default)]
+    pub loading: bool,
+    #[serde(default)]
+    pub hw_source: Option<String>,
+    #[serde(default)]
+    pub cpu_mhz: Option<f64>,
+    #[serde(default)]
+    pub cpu_temp: Option<f64>,
+    #[serde(default)]
+    pub cpu_w: Option<f64>,
+    #[serde(default)]
+    pub gpu_mhz: Option<f64>,
+    #[serde(default)]
+    pub gpu_mem_mhz: Option<f64>,
+    #[serde(default)]
+    pub gpu_temp: Option<f64>,
+    #[serde(default)]
+    pub gpu_w: Option<f64>,
+    #[serde(default)]
+    pub sys_ram_pct: Option<f64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

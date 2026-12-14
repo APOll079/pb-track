@@ -7,8 +7,15 @@ const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '
 const icon = (n) => `<svg aria-hidden="true"><use href="#i-${n}"/></svg>`;
 // Launcher colors come from CSS variables, so a theme change restyles charts in place.
 const lc = (l) => `var(--c-${String(l).replace(/[^a-z]/g, '')}, var(--accent))`;
-const LNAME = { roblox: 'Roblox', ea: 'EA', ubisoft: 'Ubisoft', battlenet: 'Battle.net', wine: 'Wine', native: 'Native', steam: 'Steam' };
-const LORDER = ['roblox', 'ea', 'ubisoft', 'battlenet', 'wine', 'native', 'steam'];
+const LNAME = { roblox: 'Roblox', ea: 'EA', ubisoft: 'Ubisoft', battlenet: 'Battle.net', epic: 'Epic', gog: 'GOG', wine: 'Wine', native: 'Native', steam: 'Steam' };
+const LORDER = ['roblox', 'ea', 'ubisoft', 'battlenet', 'epic', 'gog', 'wine', 'native', 'steam'];
+/** Metric visibility from Settings (everything shows until the server says otherwise). */
+const M = (k) => !(live.metrics && live.metrics[k] === false);
+const fmtMs = (v) => (v == null ? '—' : `${(Math.round(v * 10) / 10).toFixed(1)} ms`);
+const fmtMHz = (v) => (v == null ? null : `${nf.format(Math.round(v))} MHz`);
+const fmtC = (v) => (v == null ? null : `${Math.round(v)}°C`);
+const fmtW = (v) => (v == null ? null : `${Math.round(v)} W`);
+const joinS = (...xs) => xs.filter(Boolean).join(' · ');
 const DOW = ['Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat', 'Sun'];
 const MONTHS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
 const nf = new Intl.NumberFormat('en-US');
@@ -157,6 +164,14 @@ document.addEventListener('click', (e) => {
 
 // ---------- live state ----------
 let live = { running: false, items: [] };
+let metricsSig = '';
+let savedMtime = null;
+function applyTitle(t) {
+  t = t || 'pb-track';
+  const b = $('.brand-name');
+  if (b && b.textContent !== t) b.textContent = t;
+  if (document.title !== t) document.title = t;
+}
 let clockOffset = 0;
 let liveSig = '';
 const nowSec = () => Date.now() / 1000 + clockOffset;
@@ -167,6 +182,18 @@ async function pollLive() {
     clockOffset = l.now - Date.now() / 1000;
     live = l;
     if (l.theme_version !== themeVer) { themeVer = l.theme_version; loadTheme(); }
+    applyTitle(l.title);
+    const ms = JSON.stringify(l.metrics || {});
+    if (ms !== metricsSig) {
+      const first = metricsSig === '';
+      metricsSig = ms;
+      // Visibility changed in another tab / from Settings: redraw what depends on it.
+      if (!first && !location.hash.startsWith('#/settings')) render();
+    }
+    if (savedMtime && l.daemon_config_mtime != null && l.daemon_config_mtime >= savedMtime) {
+      savedMtime = null;
+      setSaveState('ok', 'Saved · daemon reloaded');
+    }
   } catch {
     live = { running: false, items: [], offline: true };
   }
@@ -217,7 +244,7 @@ function heroHTML() {
       <div style="min-width:0">
         <div class="eyebrow"><span class="dot live"></span>Live now${main.in_menus ? ' · in menus' : ''}</div>
         <h2><a href="${gameHref(main.id)}">${esc(main.name)}</a></h2>
-        <div class="meta">${pill(main.launcher, main.runner)}${links.join('')}</div>
+        <div class="meta">${pill(main.launcher, main.runner)}${M('patch_badges') && main.runtime && main.runtime !== 'native' ? `<span class="tag" data-tip="Compatibility runtime">${esc(main.runtime)}</span>` : ''}${links.join('')}</div>
         <div class="perf-strip" id="hero-perf">${perfStrip(main)}</div>
       </div>
       <div class="timer"><span class="js-timer" data-start="${main.started_at}">${clock(nowSec() - main.started_at)}</span>
@@ -227,19 +254,33 @@ function heroHTML() {
   </section>`;
 }
 
-/** Live FPS / GPU / CPU / RAM / VRAM readout for the running game. */
+/** Live FPS / frame time / GPU / CPU / RAM / VRAM readout, filtered by the metric toggles. */
 function perfStrip(item) {
   const p = item && item.perf;
   const fresh = p && nowSec() - p.at < 15;
   const v = (x) => (fresh ? x : null);
   const src = fresh && p.fps_source ? { mangohud: 'MangoHud', external: 'external feed', sober: 'Sober log' }[p.fps_source] || p.fps_source : null;
-  const cell = (k, val, sub, color, tipText) => `<div class="pcell" ${tipText ? `data-tip="${tipText}"` : ''}><span class="k"><i style="background:${color}"></i>${k}</span><span class="v">${val}</span><span class="s">${sub || '&nbsp;'}</span></div>`;
-  const vram = v(p?.vram_mb);
-  return cell('FPS', fmtFps(v(p?.fps)), fresh && p.avg_fps != null ? `avg ${fmtFps(p.avg_fps)}` : (src ? '' : 'no FPS source'), 'var(--series-fps)', src ? `FPS from ${src}` : 'Enable MangoHud logging or POST /api/live/fps to see FPS')
-    + cell('GPU', fmtPct(v(p?.gpu_pct)), live.gpu_name ? esc(live.gpu_name.replace(/^NVIDIA (GeForce )?/, '')) : 'no NVML', 'var(--series-gpu)')
-    + cell('CPU', fmtPct(v(p?.cpu_pct)), fresh && p.sys_cpu_pct != null ? `system ${fmtPct(p.sys_cpu_pct)}` : '', 'var(--series-cpu)', 'Game process tree, % of all cores')
-    + cell('RAM', fmtMB(v(p?.ram_mb)), 'game RSS', 'var(--series-ram)')
-    + cell('VRAM', fmtMB(vram), fresh && p.vram_total_mb ? `of ${fmtMB(p.vram_total_mb)}` : '', 'var(--series-vram)');
+  const hwsrc = fresh && p.hw_source ? (p.hw_source === 'mangohud' ? 'MangoHud log' : 'system sensors') : null;
+  const cell = (k, val, sub, color, tipText) => `<div class="pcell" ${tipText ? `data-tip="${esc(tipText)}"` : ''}><span class="k"><i style="background:${color}"></i>${k}</span><span class="v">${val}</span><span class="s">${sub || '&nbsp;'}</span></div>`;
+  const cells = [];
+  if (M('live_fps')) {
+    const fpsSub = fresh && p.loading ? 'loading…' : joinS(M('avg_fps') && fresh && p.avg_fps != null ? `avg ${fmtFps(p.avg_fps)}` : null, M('p1_low') && fresh && p.p1_low_fps != null ? `1% ${fmtFps(p.p1_low_fps)}` : null) || (src ? '' : 'no FPS source');
+    cells.push(cell('FPS', fresh && p.loading ? '…' : fmtFps(v(p?.fps)), fpsSub, 'var(--series-fps)', src ? `FPS from ${src}${p.loading ? ' (loading stall filtered)' : ''}` : 'Enable MangoHud logging or POST /api/live/fps to see FPS'));
+  }
+  if (M('frametime')) cells.push(cell('Frame time', fmtMs(v(p?.frametime_ms)), '', 'var(--series-ft)', 'Average frame time since the last sample'));
+  if (M('gpu_pct') || M('gpu_mhz') || M('gpu_temp') || M('gpu_power')) {
+    const sub = joinS(M('gpu_mhz') && fresh ? fmtMHz(p.gpu_mhz) : null, M('gpu_temp') && fresh ? fmtC(p.gpu_temp) : null, M('gpu_power') && fresh ? fmtW(p.gpu_w) : null);
+    const name = live.gpu_name ? live.gpu_name.replace(/^NVIDIA (GeForce )?/, '') : '';
+    cells.push(cell('GPU', M('gpu_pct') ? fmtPct(v(p?.gpu_pct)) : (fresh && p.gpu_temp != null ? fmtC(p.gpu_temp) : '—'), sub || esc(name) || (fresh ? '' : 'no data'), 'var(--series-gpu)', joinS(name, hwsrc ? `from ${hwsrc}` : null, fresh && p.gpu_mem_mhz != null && M('gpu_mhz') ? `memory ${fmtMHz(p.gpu_mem_mhz)}` : null)));
+  }
+  if (M('cpu_pct') || M('cpu_mhz') || M('cpu_temp') || M('cpu_power')) {
+    const sub = joinS(M('cpu_mhz') && fresh ? fmtMHz(p.cpu_mhz) : null, M('cpu_temp') && fresh ? fmtC(p.cpu_temp) : null, M('cpu_power') && fresh ? fmtW(p.cpu_w) : null);
+    cells.push(cell('CPU', M('cpu_pct') ? fmtPct(v(p?.cpu_pct)) : (fresh && p.cpu_temp != null ? fmtC(p.cpu_temp) : '—'), sub || (fresh && p.sys_cpu_pct != null ? `system ${fmtPct(p.sys_cpu_pct)}` : ''), 'var(--series-cpu)', joinS('Game process tree, % of all cores', fresh && p.sys_cpu_pct != null ? `system ${fmtPct(p.sys_cpu_pct)}` : null, hwsrc ? `clocks/temps from ${hwsrc}` : null)));
+  }
+  if (M('game_ram')) cells.push(cell('Game RAM', fmtMB(v(p?.ram_mb)), 'resident', 'var(--series-ram)', 'Resident memory of the game (anti-cheat and launcher stubs excluded)'));
+  if (M('sys_ram')) cells.push(cell('System RAM', fmtPct(v(p?.sys_ram_pct)), 'in use', 'var(--series-sysram)'));
+  if (M('vram')) cells.push(cell('VRAM', fmtMB(v(p?.vram_mb)), fresh && p.vram_total_mb ? `of ${fmtMB(p.vram_total_mb)}` : '', 'var(--series-vram)'));
+  return cells.join('') || '<div class="faint" style="padding:6px 2px">All live metrics are hidden in Settings.</div>';
 }
 
 // ---------- charts ----------
@@ -309,7 +350,7 @@ function stackedChart(series, launchers, off) {
 // ---------- router ----------
 const main = $('#main');
 let renderToken = 0;
-const routes = { '': viewOverview, library: viewLibrary, sessions: viewSessions, game: viewGame, manage: viewManage };
+const routes = { '': viewOverview, library: viewLibrary, sessions: viewSessions, game: viewGame, manage: viewManage, settings: viewSettings };
 
 function parseHash() {
   const h = location.hash.replace(/^#\/?/, '');
@@ -462,7 +503,7 @@ function libBody() {
         <div class="body"><a class="title" href="${gameHref(g.id)}" ${g.kind === 'rollup' ? 'data-unroll="1"' : ''}>${esc(g.name)}</a>
           <div class="row">${pill(g.launcher, g.runner)}<span>${(g.share * 100).toFixed(1)}% of total</span></div>
           <div class="share" style="--pc:${col}"><i style="width:${Math.max(1, g.share * 100)}%"></i></div>
-          <div class="row"><span>${sub}${g.avg_fps != null ? ` · <span class="fps-tag" data-tip="Average FPS over sessions with FPS data">${fmtFps(g.avg_fps)} FPS</span>` : ''}</span><span>${g.last_played_label ? esc(g.last_played_label) : (g.baseline_secs ? 'RoPro baseline' : '')}</span></div>
+          <div class="row"><span>${sub}${M('avg_fps') && g.avg_fps != null ? ` · <span class="fps-tag" data-tip="Average FPS over sessions with FPS data">${fmtFps(g.avg_fps)} FPS</span>` : ''}</span><span>${g.last_played_label ? esc(g.last_played_label) : (g.baseline_secs ? 'RoPro baseline' : '')}</span></div>
           <div class="foot">${link}${g.baseline_secs && g.tracked_secs ? `<span class="tag" data-tip="${esc(hrs(g.baseline_secs))} RoPro baseline + ${esc(hrs(g.tracked_secs))} tracked">+${hrs(g.tracked_secs)} tracked</span>` : ''}</div>
         </div></article>`;
     }).join('')}</div>`;
@@ -545,10 +586,11 @@ async function viewGame(id) {
       ${stat('Sessions', nf.format(g.sessions))}
       ${stat('Average session', g.sessions ? esc(dur(g.avg_secs)) : '—')}
       ${stat('Longest session', g.longest_secs ? esc(dur(g.longest_secs)) : '—')}
-      ${stat('Avg FPS', fmtFps(g.avg_fps), g.avg_fps != null ? 'weighted by measured time' : 'no FPS data yet')}
+      ${M('avg_fps') ? stat('Avg FPS', fmtFps(g.avg_fps), g.avg_fps != null ? 'weighted by measured time' : 'no FPS data yet') : ''}
       ${stat('First played', esc(g.first_played_label || '—'), '', 'kpi-date')}
       ${stat('Last played', esc(g.last_played_label || '—'), '', 'kpi-date')}
     </div>
+    ${gamePerfHTML(g.perf)}
     <div class="section"><div class="grid-2">
       <div class="card chart-card"><div class="ch-head"><div><h3>Time of day</h3><div class="ch-sub">${ins.peak_hour != null ? `Usually around ${pad2(ins.peak_hour)}:00` : 'No tracked sessions yet'}</div></div>${ins.archetype ? `<span class="archetype">${icon('moon')}${esc(ins.archetype)}</span>` : ''}</div>${hoursChart(ins.hours, ins.peak_hour)}</div>
       <div class="card chart-card"><div class="ch-head"><div><h3>Day of week</h3></div></div>${dowChart(ins.dow)}</div>
@@ -559,6 +601,54 @@ async function viewGame(id) {
       ${sess.length ? sessionGroups(sess) : '<div class="card empty"><b>No timestamped sessions</b>Only RoPro baseline time so far.</div>'}</div>`;
 }
 afterRender.game = () => bindSessionActions(main);
+
+/** Delta badge: green when the change is good for the player. */
+function deltaBadge(pct, higherIsBetter, label) {
+  if (pct == null) return '';
+  const good = higherIsBetter ? pct >= 0 : pct <= 0;
+  const flat = Math.abs(pct) < 1;
+  return `<span class="delta ${flat ? 'flat' : good ? 'up' : 'down'}">${pct > 0 ? '+' : ''}${fmt1(pct)}% ${esc(label)}</span>`;
+}
+
+/** Lifetime FPS, hardware averages/peaks and the baseline-vs-recent comparison. */
+function gamePerfHTML(pf) {
+  if (!pf || !pf.sessions_with_perf) return '';
+  const L = pf.lifetime;
+  const st = (key, k, v, s) => (M(key) ? `<div class="pst"><span class="k">${k}</span><span class="v">${v}</span>${s ? `<span class="s">${s}</span>` : ''}</div>` : '');
+  const fps = st('avg_fps', 'Avg FPS', fmtFps(L.avg_fps)) + st('median_fps', 'Mid (median)', fmtFps(L.median_fps)) + st('high_fps', 'High (p99)', fmtFps(L.high_fps))
+    + st('p1_low', '1% low', fmtFps(L.p1_low_fps)) + st('p01_low', '0.1% low', fmtFps(L.p01_low_fps))
+    + st('frametime', 'Frame time', fmtMs(L.frametime_avg_ms), L.frametime_p99_ms != null ? `p99 ${fmtMs(L.frametime_p99_ms)}` : '');
+  const hwRow = (key, label, avg, peak, f) => (M(key) && (avg != null || peak != null) ? `<tr><td>${label}</td><td class="r">${f(avg) ?? '—'}</td><td class="r">${f(peak) ?? '—'}</td></tr>` : '');
+  const pct = (x) => (x == null ? null : fmtPct(x));
+  const mb = (x) => (x == null ? null : fmtMB(x));
+  const hw = hwRow('cpu_pct', 'CPU load (game)', L.avg_cpu_pct, L.peak_cpu_pct, pct) + hwRow('cpu_mhz', 'CPU clock', L.avg_cpu_mhz, L.peak_cpu_mhz, fmtMHz)
+    + hwRow('cpu_temp', 'CPU temperature', L.avg_cpu_temp, L.peak_cpu_temp, fmtC) + hwRow('cpu_power', 'CPU power', L.avg_cpu_w, L.peak_cpu_w, fmtW)
+    + hwRow('gpu_pct', 'GPU load', L.avg_gpu_pct, L.peak_gpu_pct, pct) + hwRow('gpu_mhz', 'GPU core clock', L.avg_gpu_mhz, L.peak_gpu_mhz, fmtMHz)
+    + hwRow('gpu_mhz', 'GPU memory clock', L.avg_gpu_mem_mhz, L.peak_gpu_mem_mhz, fmtMHz) + hwRow('gpu_temp', 'GPU temperature', L.avg_gpu_temp, L.peak_gpu_temp, fmtC)
+    + hwRow('gpu_power', 'GPU power', L.avg_gpu_w, L.peak_gpu_w, fmtW) + hwRow('game_ram', 'Game RAM', L.avg_ram_mb, L.peak_ram_mb, mb)
+    + hwRow('sys_ram', 'System RAM', L.avg_sys_ram_pct, L.peak_sys_ram_pct, pct) + hwRow('vram', 'VRAM', L.avg_vram_mb, L.peak_vram_mb, mb);
+  const d = pf.delta;
+  let deltaHTML = '';
+  if (d && M('patch_badges')) {
+    const what = d.by_env ? (d.changed.length ? d.changed.map(esc).join(' · ') : 'setup changed') : `last ${d.recent.sessions} vs previous ${d.baseline.sessions} sessions`;
+    deltaHTML = `<div class="delta-row"><div class="delta-badges">${M('avg_fps') ? deltaBadge(d.delta_pct.avg_fps, true, 'avg FPS') : ''}${M('p1_low') ? deltaBadge(d.delta_pct.p1_low_fps, true, '1% low') : ''}${M('frametime') ? deltaBadge(d.delta_pct.frametime_avg_ms, false, 'frame time') : ''}</div>
+      <div class="faint">${what}: ${fmtFps(d.baseline.avg_fps)} → <b class="muted">${fmtFps(d.recent.avg_fps)}</b> avg FPS</div></div>`;
+  }
+  const groups = M('patch_badges') && pf.env_groups.length ? `<table class="tbl envtbl"><thead><tr><th>GPU driver</th><th>Runtime</th><th class="r">Sessions</th><th class="r">Avg FPS</th><th class="r">1% low</th><th>Used</th></tr></thead><tbody>${pf.env_groups.map((e) => `<tr><td>${esc(e.driver)}</td><td>${esc(e.runtime)}</td><td class="r">${e.sessions}</td><td class="r">${fmtFps(e.avg_fps)}</td><td class="r">${fmtFps(e.p1_low_fps)}</td><td class="faint">${esc(e.first === e.last ? e.first : `${e.first} – ${e.last}`)}</td></tr>`).join('')}</tbody></table>` : '';
+  return `<div class="section"><div class="section-head"><h2>Performance</h2><span class="hint">${pf.sessions_with_perf} session${pf.sessions_with_perf === 1 ? '' : 's'} with telemetry</span></div>
+    <div class="card gperf">${fps ? `<div class="perf-stats">${fps}</div>` : ''}${deltaHTML}
+      ${hw ? `<table class="tbl hwtbl"><thead><tr><th>Hardware</th><th class="r">Average</th><th class="r">Peak</th></tr></thead><tbody>${hw}</tbody></table>` : ''}
+      ${groups}</div></div>`;
+}
+
+function envTags(e) {
+  if (!e || !M('patch_badges')) return '';
+  const t = [];
+  if (e.gpu_driver) t.push(`<span class="tag env" data-tip="GPU driver">${esc(e.gpu_driver)}</span>`);
+  if (e.runtime && e.runtime !== 'native') t.push(`<span class="tag env" data-tip="Runtime">${esc(e.runtime)}</span>`);
+  if (e.kernel) t.push(`<span class="tag env" data-tip="Kernel">${esc(e.kernel.replace(/-.*$/, ''))}</span>`);
+  return t.join('');
+}
 
 // ---------- sessions ----------
 let sessState = { offset: 0, list: [], total: 0, total_secs: 0 };
@@ -587,8 +677,8 @@ function sessionRow(s) {
   return `<div class="srow" data-sid="${esc(s.id)}">
     ${img(s.icon, 'icon-img', '', mono(s.game))}
     <div class="what"><div class="n"><a href="${gameHref(s.game_id)}">${esc(s.game)}</a></div>
-      <div class="d">${esc(s.game)} played for <b>${esc(durLong(s.duration_secs))}</b> from ${esc(s.time_range)} on ${esc(s.date_label)}${s.perf?.avg_fps != null ? ` · <b>${fmtFps(s.perf.avg_fps)}</b> avg FPS` : ''}</div></div>
-    <div class="tags">${s.open ? '<span class="live-badge"><span class="dot live"></span>LIVE</span>' : ''}${s.source === 'backfill' ? '<span class="tag" data-tip="Rebuilt from Sober logs">backfill</span>' : ''}${pill(s.launcher)}${link}</div>
+      <div class="d">${esc(s.game)} played for <b>${esc(durLong(s.duration_secs))}</b> from ${esc(s.time_range)} on ${esc(s.date_label)}${M('avg_fps') && s.perf?.avg_fps != null ? ` · <b>${fmtFps(s.perf.avg_fps)}</b> avg FPS` : ''}${M('p1_low') && s.perf?.p1_low_fps != null ? ` · ${fmtFps(s.perf.p1_low_fps)} 1% low` : ''}</div></div>
+    <div class="tags">${envTags(s.env)}${s.open ? '<span class="live-badge"><span class="dot live"></span>LIVE</span>' : ''}${s.source === 'backfill' ? '<span class="tag" data-tip="Rebuilt from Sober logs">backfill</span>' : ''}${pill(s.launcher)}${link}</div>
     <div class="acts">${s.perf || s.open ? `<button class="btn icon sm ghost" data-perf="${esc(s.id)}" data-tip="Performance">${icon('pulse')}</button>` : ''}${s.open ? '' : `<button class="btn icon sm ghost" data-split="${esc(s.id)}" data-tip="Split this session">${icon('scissors')}</button><button class="btn icon sm ghost danger" data-del="${esc(s.id)}" data-tip="Delete this session">${icon('trash')}</button>`}</div>
   </div>`;
 }
@@ -668,13 +758,20 @@ function bindSessionActions(root) {
 }
 
 // ---------- session telemetry ----------
-const SERIES = [
-  { k: 'fps', label: 'FPS', color: 'var(--series-fps)', axis: 'fps', fmt: fmtFps },
-  { k: 'gpu_pct', label: 'GPU %', color: 'var(--series-gpu)', axis: 'pct', fmt: fmtPct },
-  { k: 'cpu_pct', label: 'CPU %', color: 'var(--series-cpu)', axis: 'pct', fmt: fmtPct },
-  { k: 'ram_mb', label: 'RAM', color: 'var(--series-ram)', axis: 'mb', fmt: fmtMB },
-  { k: 'vram_mb', label: 'VRAM', color: 'var(--series-vram)', axis: 'mb', fmt: fmtMB },
+const SERIES_ALL = [
+  { k: 'fps', label: 'FPS', color: 'var(--series-fps)', axis: 'fps', fmt: fmtFps, m: 'live_fps' },
+  { k: 'frametime_ms', label: 'Frame time', color: 'var(--series-ft)', axis: 'ms', fmt: fmtMs, m: 'frametime' },
+  { k: 'gpu_pct', label: 'GPU %', color: 'var(--series-gpu)', axis: 'pct', fmt: fmtPct, m: 'gpu_pct' },
+  { k: 'cpu_pct', label: 'CPU %', color: 'var(--series-cpu)', axis: 'pct', fmt: fmtPct, m: 'cpu_pct' },
+  { k: 'gpu_temp', label: 'GPU °C', color: 'var(--series-gtemp)', axis: 'temp', fmt: (v) => fmtC(v) ?? '—', m: 'gpu_temp' },
+  { k: 'cpu_temp', label: 'CPU °C', color: 'var(--series-ctemp)', axis: 'temp', fmt: (v) => fmtC(v) ?? '—', m: 'cpu_temp' },
+  { k: 'ram_mb', label: 'RAM', color: 'var(--series-ram)', axis: 'mb', fmt: fmtMB, m: 'game_ram' },
+  { k: 'vram_mb', label: 'VRAM', color: 'var(--series-vram)', axis: 'mb', fmt: fmtMB, m: 'vram' },
 ];
+// Series hidden by default until switched on (keeps the chart readable).
+const SERIES_DEFAULT_OFF = ['frametime_ms', 'gpu_temp', 'cpu_temp'];
+let SERIES = SERIES_ALL;
+const perfOff = () => prefs.get('perfOff2', SERIES_DEFAULT_OFF);
 
 async function togglePerf(row, id, btn) {
   const next = row.nextElementSibling;
@@ -702,24 +799,35 @@ function drawPerf(box) {
   const t = box._t;
   const p = t.perf || {};
   const rows = t.timeline || [];
-  const off = prefs.get('perfOff', []);
-  const stat = (k, v, s) => `<div class="pst"><span class="k">${k}</span><span class="v">${v}</span>${s ? `<span class="s">${s}</span>` : ''}</div>`;
-  const stats = stat('Avg FPS', fmtFps(p.avg_fps), p.fps_sample_count ? `${nf.format(p.fps_sample_count)} samples` : 'no FPS source')
-    + stat('1% low', fmtFps(p.p1_low_fps), p.min_fps != null ? `min ${fmtFps(p.min_fps)} · max ${fmtFps(p.max_fps)}` : '')
-    + stat('CPU', fmtPct(p.avg_cpu_pct), p.peak_cpu_pct != null ? `peak ${fmtPct(p.peak_cpu_pct)}` : '')
-    + stat('GPU', fmtPct(p.avg_gpu_pct), p.peak_gpu_pct != null ? `peak ${fmtPct(p.peak_gpu_pct)}` : '')
-    + stat('RAM', fmtMB(p.avg_ram_mb), p.peak_ram_mb != null ? `peak ${fmtMB(p.peak_ram_mb)}` : '')
-    + stat('VRAM peak', fmtMB(p.peak_vram_mb), p.vram_total_mb ? `of ${fmtMB(p.vram_total_mb)}` : '');
+  SERIES = SERIES_ALL.filter((sr) => M(sr.m));
+  const off = perfOff();
+  const stat = (key, k, v, s) => (M(key) ? `<div class="pst"><span class="k">${k}</span><span class="v">${v}</span>${s ? `<span class="s">${s}</span>` : ''}</div>` : '');
+  const exact = p.mango_ingested ? 'exact, from the MangoHud log' : (p.fps_sample_count ? `${nf.format(p.fps_sample_count)} samples` : 'no FPS source');
+  const pk = (avg, peak, f) => joinS(avg != null ? `avg ${f(avg)}` : null, peak != null ? `peak ${f(peak)}` : null);
+  const stats = stat('avg_fps', 'Avg FPS', fmtFps(p.avg_fps), exact)
+    + stat('median_fps', 'Mid', fmtFps(p.median_fps), 'median')
+    + stat('high_fps', 'High', fmtFps(p.high_fps), 'p99')
+    + stat('p1_low', '1% low', fmtFps(p.p1_low_fps), p.min_fps != null ? `min ${fmtFps(p.min_fps)}` : '')
+    + stat('p01_low', '0.1% low', fmtFps(p.p01_low_fps), '')
+    + stat('frametime', 'Frame time', fmtMs(p.frametime_avg_ms), p.frametime_p99_ms != null ? `p99 ${fmtMs(p.frametime_p99_ms)}` : '')
+    + stat('cpu_pct', 'CPU', fmtPct(p.avg_cpu_pct), joinS(p.peak_cpu_pct != null ? `peak ${fmtPct(p.peak_cpu_pct)}` : null, M('cpu_mhz') ? fmtMHz(p.avg_cpu_mhz) : null))
+    + (M('cpu_temp') || M('cpu_power') ? stat('cpu_pct', 'CPU temp · power', joinS(M('cpu_temp') ? fmtC(p.avg_cpu_temp) : null, M('cpu_power') ? fmtW(p.avg_cpu_w) : null) || '—', joinS(M('cpu_temp') && p.peak_cpu_temp != null ? `peak ${fmtC(p.peak_cpu_temp)}` : null, M('cpu_power') && p.peak_cpu_w != null ? `peak ${fmtW(p.peak_cpu_w)}` : null)) : '')
+    + stat('gpu_pct', 'GPU', fmtPct(p.avg_gpu_pct), joinS(p.peak_gpu_pct != null ? `peak ${fmtPct(p.peak_gpu_pct)}` : null, M('gpu_mhz') ? fmtMHz(p.avg_gpu_mhz) : null))
+    + (M('gpu_temp') || M('gpu_power') ? stat('gpu_pct', 'GPU temp · power', joinS(M('gpu_temp') ? fmtC(p.avg_gpu_temp) : null, M('gpu_power') ? fmtW(p.avg_gpu_w) : null) || '—', joinS(M('gpu_temp') && p.peak_gpu_temp != null ? `peak ${fmtC(p.peak_gpu_temp)}` : null, M('gpu_power') && p.peak_gpu_w != null ? `peak ${fmtW(p.peak_gpu_w)}` : null)) : '')
+    + stat('game_ram', 'Game RAM', fmtMB(p.avg_ram_mb), p.peak_ram_mb != null ? `peak ${fmtMB(p.peak_ram_mb)}` : '')
+    + stat('sys_ram', 'System RAM', fmtPct(p.avg_sys_ram_pct), p.peak_sys_ram_pct != null ? `peak ${fmtPct(p.peak_sys_ram_pct)}` : '')
+    + stat('vram', 'VRAM peak', fmtMB(p.peak_vram_mb), p.vram_total_mb ? `of ${fmtMB(p.vram_total_mb)}` : pk(p.avg_vram_mb, null, fmtMB));
+  const env = t.env && M('patch_badges') ? `<div class="perf-env">${envTags(t.env)}${t.env.gpu_name ? `<span class="faint">${esc(t.env.gpu_name)}</span>` : ''}</div>` : '';
   const has = (k) => rows.some((r) => r[k] != null);
   const pills = SERIES.map((sr) => `<button class="spill ${off.includes(sr.k) ? 'off' : ''}" data-series="${sr.k}" ${has(sr.k) ? '' : 'disabled data-tip="Not recorded for this session"'}><i style="background:${sr.color}"></i>${sr.label}</button>`).join('');
-  box.innerHTML = `<div class="perf-stats">${stats}</div>
-    <div class="perf-chart-head"><div class="legend">${pills}</div><span class="hint">${rows.length ? `${rows.length} buckets · hover for values` : ''}</span></div>
-    ${rows.length ? perfChart(t, off) : '<div class="empty" style="padding:18px"><b>No telemetry for this session</b>Backfilled and pre-v0.3 sessions have none.</div>'}`;
-  box.querySelector('.perf-chart-head').addEventListener('click', (e) => {
+  const chart = M('session_chart') ? `<div class="perf-chart-head"><div class="legend">${pills}</div><span class="hint">${rows.length ? `${rows.length} buckets · hover for values` : ''}</span></div>
+    ${rows.length ? perfChart(t, off) : '<div class="empty" style="padding:18px"><b>No telemetry for this session</b>Backfilled and pre-v0.3 sessions have none.</div>'}` : '';
+  box.innerHTML = `${env}<div class="perf-stats">${stats}</div>${chart}`;
+  box.querySelector('.perf-chart-head')?.addEventListener('click', (e) => {
     const b = e.target.closest('[data-series]');
     if (!b || b.disabled) return;
-    const o = prefs.get('perfOff', []);
-    prefs.set('perfOff', o.includes(b.dataset.series) ? o.filter((x) => x !== b.dataset.series) : [...o, b.dataset.series]);
+    const o = perfOff();
+    prefs.set('perfOff2', o.includes(b.dataset.series) ? o.filter((x) => x !== b.dataset.series) : [...o, b.dataset.series]);
     drawPerf(box);
   });
   bindPerfHover(box);
@@ -750,7 +858,9 @@ function perfChart(t, off) {
   const maxOf = (k) => Math.max(0, ...rows.map((r) => r[k] ?? 0));
   const scale = {
     fps: niceMax(maxOf('fps') * 1.08),
+    ms: niceMax(Math.min(maxOf('frametime_ms'), 250) * 1.1),
     pct: 100,
+    temp: Math.max(100, niceMax(Math.max(maxOf('gpu_temp'), maxOf('cpu_temp')))),
     mb: niceMax(Math.max(maxOf('ram_mb'), maxOf('vram_mb'), t.perf?.vram_total_mb && !off.includes('vram_mb') ? t.perf.vram_total_mb : 0)),
   };
   const W = 1000, H = 220;
@@ -768,9 +878,10 @@ function perfChart(t, off) {
     const area = sr.k === 'fps' ? `<path d="${d}" fill="none" stroke="${sr.color}" stroke-opacity=".18" stroke-width="7" vector-effect="non-scaling-stroke" stroke-linejoin="round"/>` : '';
     return `${area}<path d="${d}" fill="none" stroke="${sr.color}" stroke-width="${sr.k === 'fps' ? 2 : 1.5}" vector-effect="non-scaling-stroke" stroke-linejoin="round" stroke-linecap="round"/>`;
   }).join('');
-  const leftAxis = on.some((sr) => sr.axis === 'fps') ? 'fps' : (on.some((sr) => sr.axis === 'pct') ? 'pct' : 'mb');
-  const rightAxis = leftAxis !== 'pct' && on.some((sr) => sr.axis === 'pct') ? 'pct' : (leftAxis !== 'mb' && on.some((sr) => sr.axis === 'mb') ? 'mb' : null);
-  const lab = (axis, v) => (axis === 'fps' ? fmtFps(v) : axis === 'pct' ? `${Math.round(v)}%` : fmtMB(v));
+  const axes = ['fps', 'ms', 'pct', 'temp', 'mb'].filter((a) => on.some((sr) => sr.axis === a));
+  const leftAxis = axes[0] || 'pct';
+  const rightAxis = axes[1] || null;
+  const lab = (axis, v) => (axis === 'fps' ? fmtFps(v) : axis === 'pct' ? `${Math.round(v)}%` : axis === 'ms' ? `${Math.round(v)} ms` : axis === 'temp' ? `${Math.round(v)}°` : fmtMB(v));
   const ticks = [0, 0.25, 0.5, 0.75, 1];
   const grid = ticks.map((f) => `<div class="gl" style="bottom:${f * 100}%"><span class="l">${lab(leftAxis, scale[leftAxis] * f)}</span>${rightAxis ? `<span class="r">${lab(rightAxis, scale[rightAxis] * f)}</span>` : ''}</div>`).join('');
   const xt = [0, 0.25, 0.5, 0.75, 1].map((f) => `<span style="left:${f * 100}%">${elapsed(dur * f)}</span>`).join('');
@@ -794,7 +905,7 @@ function bindPerfHover(box) {
   const rows = t.timeline;
   const dur = Number(c.dataset.dur);
   const scale = JSON.parse(c.dataset.scale);
-  const off = prefs.get('perfOff', []);
+  const off = perfOff();
   const on = SERIES.filter((sr) => !off.includes(sr.k) && rows.some((r) => r[sr.k] != null));
   const xh = c.querySelector('.xhair'), dots = c.querySelector('.pdots');
   const tf = new Intl.DateTimeFormat('en-GB', { hour: '2-digit', minute: '2-digit', second: '2-digit', hourCycle: 'h23', timeZone: t.timezone || undefined });
@@ -876,6 +987,195 @@ afterRender.manage = () => {
   });
 };
 
+// ---------- settings ----------
+let settingsCache = null;
+
+/** Save indicator in the settings header: idle | saving | wait | ok | err. */
+function setSaveState(state, msg) {
+  const el = $('#save-state');
+  if (!el) return;
+  el.className = `save-state ${state}`;
+  el.textContent = msg;
+}
+
+const METRIC_LABELS = {
+  live_fps: ['Live FPS', 'Rolling FPS on the Overview card'], avg_fps: ['Average FPS', ''], median_fps: ['Mid (median) FPS', ''],
+  high_fps: ['High FPS (p99)', ''], p1_low: ['1% low', ''], p01_low: ['0.1% low', 'Exact once the MangoHud summary is ingested'],
+  frametime: ['Frame time', 'Average and p99'], session_chart: ['Session timeline chart', 'FPS / frame time / load over a session'],
+  cpu_pct: ['CPU load', 'Game process share'], cpu_mhz: ['CPU clock', ''], cpu_temp: ['CPU temperature', ''], cpu_power: ['CPU power', 'RAPL or MangoHud'],
+  gpu_pct: ['GPU load', ''], gpu_mhz: ['GPU clocks', 'Core and memory'], gpu_temp: ['GPU temperature', ''], gpu_power: ['GPU power', ''],
+  game_ram: ['Game RAM', 'Resident memory of the game'], sys_ram: ['System RAM', 'Percent of total'], vram: ['VRAM', ''],
+  patch_badges: ['Driver / Proton tags', 'Tags and comparisons by driver, kernel and runtime'],
+};
+const SOURCE_LABELS = {
+  steam: ['Steam', 'Native and Proton games started by Steam'], wine: ['Wine / Proton', 'Any Windows .exe under Wine or Proton'],
+  epic: ['Epic Games', 'EGL inside a prefix, Heroic or Legendary'], heroic_lutris: ['Heroic & Lutris', 'Runners and their playtime files'],
+  flatpak_sober: ['Flatpak & Sober', 'Flatpak games, and Roblox through Sober'], native: ['Native Linux', 'Listed in native_games, or started by Heroic/Lutris'],
+  track_roblox: ['Roblox experiences', 'Per-experience time from Sober logs'],
+};
+
+const sw = (sec, key, on, label, hint = '') => `<label class="set-row toggle-row"><span class="set-l"><b>${esc(label)}</b>${hint ? `<span class="faint">${esc(hint)}</span>` : ''}</span>
+  <span class="toggle"><input type="checkbox" data-set="${sec}.${key}" ${on ? 'checked' : ''}><span class="sw"></span></span></label>`;
+const numRow = (sec, key, v, label, hint, min, max, unit = '') => `<label class="set-row"><span class="set-l"><b>${esc(label)}</b>${hint ? `<span class="faint">${esc(hint)}</span>` : ''}</span>
+  <span class="set-in"><input class="field num" type="number" data-set="${sec}.${key}" data-num value="${esc(v ?? '')}" min="${min}" max="${max}">${unit ? `<span class="faint">${unit}</span>` : ''}</span></label>`;
+const fmtBytes = (b) => (b >= 1 << 30 ? `${fmt1(b / (1 << 30))} GB` : b >= 1 << 20 ? `${fmt1(b / (1 << 20))} MB` : `${Math.round((b || 0) / 1024)} KB`);
+
+async function viewSettings() {
+  const s = settingsCache = await api('/api/settings');
+  const p = s.polling, so = s.sources, mh = s.mangohud;
+  const polls = s.choices.poll_interval_ms.map((v) => `<button class="${v === p.poll_interval_ms ? 'on' : ''}" data-poll="${v}">${v < 1000 ? `${v} ms` : `${v / 1000} s`}</button>`).join('');
+  const metrics = Object.keys(METRIC_LABELS).filter((k) => k in (s.metrics || {}))
+    .map((k) => sw('metrics', k, s.metrics[k], METRIC_LABELS[k][0], METRIC_LABELS[k][1])).join('');
+  const sources = Object.keys(SOURCE_LABELS).map((k) => sw('sources', k, so[k], SOURCE_LABELS[k][0], SOURCE_LABELS[k][1])).join('');
+  return `<div class="page-head"><div><h1>Settings</h1><p class="sub">Saved to <code>${esc(s.config_path)}</code> as you change them. The daemon reloads on its next poll.</p></div>
+      <span id="save-state" class="save-state">All changes saved</span></div>
+    <div class="settings">
+    <section class="card pad set-sec" id="set-general"><h2>General &amp; branding</h2>
+      <label class="set-row"><span class="set-l"><b>Dashboard title</b><span class="faint">Shown in the sidebar and browser tab. Empty uses “pb-track”.</span></span>
+        <span class="set-in"><input class="field" type="text" maxlength="60" data-set="general.title" value="${esc(s.general.title || '')}" placeholder="pb-track"></span></label>
+      <div class="set-row"><span class="set-l"><b>Daemon</b><span class="faint" id="st-daemon">Checking…</span></span><span class="set-in" id="st-daemon-badge"></span></div>
+      <div class="set-row"><span class="set-l"><b>systemd service</b><span class="faint" id="st-systemd">Checking…</span></span><span class="set-in" id="st-systemd-badge"></span></div>
+      <div class="set-row"><span class="set-l"><b>Configuration</b><span class="faint">Download config.toml, or restore the defaults. Aliases, ignores, the timezone and theme are kept, and the old file is backed up.</span></span>
+        <span class="set-in btns"><a class="btn" href="/api/settings/export">${icon('download')}Export</a><button class="btn danger" id="set-reset">Reset to defaults</button></span></div>
+    </section>
+    <section class="card pad set-sec" id="set-polling"><h2>Polling &amp; filtering</h2>
+      <div class="set-row"><span class="set-l"><b>Poll interval</b><span class="faint">How often running games are checked and sampled. 1 s is a good balance.</span></span>
+        <span class="set-in"><div class="seg" id="set-poll">${polls}</div></span></div>
+      ${numRow('polling', 'hop_merge_secs', p.hop_merge_secs, 'Relaunch merge window', 'A game started again within this time continues the same session.', 0, 3600, 's')}
+      ${numRow('polling', 'min_session_secs', p.min_session_secs, 'Minimum session length', 'Shorter sessions are dropped.', 0, 3600, 's')}
+      ${numRow('polling', 'sample_secs', p.sample_secs, 'Timeline bucket', 'Seconds per point on the session chart.', 1, 60, 's')}
+      ${numRow('polling', 'ingest_interval_secs', p.ingest_interval_secs, 'MangoHud ingestion interval', 'How often finished logs are read into the database.', 10, 3600, 's')}
+      ${sw('polling', 'filter_loading', p.filter_loading, 'Filter loading screens & stalls', 'Leave out samples below the FPS floor or above the frame-time ceiling.')}
+      ${numRow('polling', 'min_fps', p.min_fps, 'FPS floor', 'Samples below this count as loading.', 0, 60, 'fps')}
+      ${numRow('polling', 'max_frametime_ms', p.max_frametime_ms, 'Frame-time ceiling', 'Longer frames count as a stall.', 50, 5000, 'ms')}
+      ${numRow('polling', 'trim_secs', p.trim_secs, 'Trim session edges', 'Ignore the first and last seconds of each log (menus, shader compile).', 0, 120, 's')}
+    </section>
+    <section class="card pad set-sec" id="set-sources"><h2>Tracking sources</h2><p class="faint">Turned-off sources are not tracked. Their past sessions remain.</p>${sources}</section>
+    <section class="card pad set-sec" id="set-metrics"><h2>Telemetry &amp; metric visibility</h2>
+      ${sw('telemetry', 'enabled', s.telemetry.enabled, 'Collect telemetry', 'FPS, load, clocks, temperatures and memory while a game runs.')}
+      <div class="set-grid">${metrics}</div></section>
+    <section class="card pad set-sec" id="set-mango"><h2>MangoHud</h2>
+      <label class="set-row"><span class="set-l"><b>Log folder</b><span class="faint">Empty searches ${esc(mh.folders.slice(0, 2).join(', '))} and similar.</span></span>
+        <span class="set-in"><input class="field" type="text" data-set="mangohud.folder" value="${esc(mh.folder || '')}" placeholder="~/mangohud"></span></label>
+      ${numRow('mangohud', 'log_interval_ms', mh.log_interval_ms, 'Log interval', 'MangoHud log_interval. 100 ms gives accurate lows.', 0, 10000, 'ms')}
+      ${sw('mangohud', 'invisible', mh.invisible, 'Invisible overlay', 'Write alpha=0 so MangoHud logs without drawing on screen.')}
+      <div class="set-row"><span class="set-l"><b>MangoHud.conf</b><span class="faint" id="st-mconf">Checking…</span></span>
+        <span class="set-in btns"><span id="st-mconf-badge"></span><button class="btn" id="set-mapply">Apply helper settings</button></span></div>
+      ${sw('mangohud', 'auto_cleanup', mh.auto_cleanup, 'Auto-clean old logs', 'Delete a CSV only after its session is stored in the database and the file is older than the retention period (at least 24 h).')}
+      ${numRow('mangohud', 'retention_hours', mh.retention_hours, 'Keep logs for', 'Minimum 24 hours.', 24, 8760, 'h')}
+      <div class="set-row"><span class="set-l"><b>Log storage</b><span class="faint" id="st-storage">Checking…</span></span>
+        <span class="set-in btns"><button class="btn" id="set-ingest">${icon('refresh')}Ingest now</button></span></div>
+      ${sw('mangohud', 'auto_fetch_art', mh.auto_fetch_art, 'Fetch cover art automatically', 'Download icons and banners for new games.')}
+      <div class="set-row"><span class="set-l"><b>Store playtime</b><span class="faint">Import playtime that Heroic and Lutris recorded before pb-track ran.</span></span>
+        <span class="set-in btns"><button class="btn" id="set-stores">${icon('download')}Import now</button></span></div>
+    </section></div>`;
+}
+
+async function loadSettingsStatus() {
+  let st;
+  try { st = await api('/api/settings/status'); } catch (e) { $('#st-daemon') && ($('#st-daemon').textContent = e.message); return; }
+  if (!$('#st-daemon')) return;
+  const badge = (ok, txt) => `<span class="badge ${ok ? 'ok' : 'warn'}">${esc(txt)}</span>`;
+  const d = st.daemon;
+  $('#st-daemon').textContent = d.running
+    ? `pid ${d.pid} · v${d.version} · polling every ${d.poll_interval_ms ? (d.poll_interval_ms < 1000 ? `${d.poll_interval_ms} ms` : `${d.poll_interval_ms / 1000} s`) : '—'}${d.gpu_name ? ` · ${d.gpu_name}` : ''}`
+    : 'Not running. Start it with `systemctl --user start pb-track` or `pb-track daemon`.';
+  $('#st-daemon-badge').innerHTML = badge(d.running, d.running ? 'Running' : 'Stopped');
+  const sd = st.systemd;
+  $('#st-systemd').textContent = sd.available
+    ? `${sd.LoadState === 'loaded' ? `${sd.ActiveState} (${sd.SubState}) · ${sd.UnitFileState || 'static'}` : 'pb-track.service is not installed. Run ./install.sh to add it.'}${sd.NRestarts && sd.NRestarts !== '0' ? ` · ${sd.NRestarts} restarts` : ''}`
+    : `Unavailable: ${sd.error || 'no systemd user session'}`;
+  $('#st-systemd-badge').innerHTML = sd.available ? badge(sd.ActiveState === 'active', sd.ActiveState || 'unknown') : '';
+  const mc = st.mangohud;
+  $('#st-mconf').textContent = !mc.exists ? `${mc.path} does not exist. “Apply” creates it.`
+    : mc.configured ? `${mc.path} logs to the right folder (log_interval ${mc.log_interval}${mc.invisible ? ', alpha=0' : ''}).`
+    : `${mc.path} needs: ${mc.wanted.join(', ')}`;
+  $('#st-mconf-badge').innerHTML = badge(mc.configured, mc.configured ? 'Configured' : 'Needs setup');
+  const sg = st.storage;
+  $('#st-storage').textContent = `${sg.csv_files} CSV files (${fmtBytes(sg.csv_bytes)}) on disk · ${sg.ingested} ingested · ${sg.unmatched} unmatched · ${sg.deleted} cleaned up`;
+}
+
+afterRender.settings = () => {
+  loadSettingsStatus();
+  const saveQ = [];
+  let saving = false;
+  const save = async (patch) => {
+    saveQ.push(patch);
+    if (saving) return;
+    saving = true;
+    while (saveQ.length) {
+      // Coalesce queued edits into one PATCH.
+      const merged = {};
+      for (const pt of saveQ.splice(0)) for (const [sec, kv] of Object.entries(pt)) merged[sec] = { ...(merged[sec] || {}), ...kv };
+      setSaveState('saving', 'Saving…');
+      try {
+        const r = await api('/api/settings', { method: 'PATCH', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(merged) });
+        settingsCache = r.settings;
+        if (!r.changed.length) { setSaveState('ok', 'All changes saved'); continue; }
+        savedMtime = r.settings.config_mtime;
+        if (live.running) setSaveState('wait', 'Saved · waiting for the daemon…');
+        else { setSaveState('ok', 'Saved (daemon not running)'); savedMtime = null; }
+        if (merged.metrics) metricsSig = '';
+        if (merged.general) applyTitle(r.settings.general.effective_title);
+      } catch (e) {
+        setSaveState('err', e.message);
+        toast(e.message, true);
+        // Put the controls back to what is stored.
+        restore();
+      }
+    }
+    saving = false;
+  };
+  const get = (path) => path.split('.').reduce((o, k) => o?.[k], settingsCache);
+  const restore = () => $$('[data-set]').forEach((el) => {
+    const v = get(el.dataset.set.replace(/^general\.title$/, 'general.title'));
+    if (el.type === 'checkbox') el.checked = !!v; else el.value = v ?? '';
+  });
+  $$('[data-set]').forEach((el) => {
+    const [sec, key] = el.dataset.set.split('.');
+    if (el.type === 'checkbox') {
+      el.addEventListener('change', () => save({ [sec]: { [key]: el.checked } }));
+    } else {
+      const commit = () => {
+        const raw = el.value.trim();
+        const v = el.dataset.num != null ? (raw === '' ? null : Number(raw)) : raw;
+        if (String(v ?? '') === String(get(el.dataset.set) ?? '')) return;
+        if (el.dataset.num != null && v == null) { el.value = get(el.dataset.set) ?? ''; return; }
+        save({ [sec]: { [key]: v } });
+      };
+      el.addEventListener('change', commit);
+      el.addEventListener('keydown', (e) => { if (e.key === 'Enter') el.blur(); if (e.key === 'Escape') { el.value = get(el.dataset.set) ?? ''; el.blur(); } });
+    }
+  });
+  $('#set-poll').addEventListener('click', (e) => {
+    const b = e.target.closest('[data-poll]');
+    if (!b || b.classList.contains('on')) return;
+    $$('#set-poll button').forEach((x) => x.classList.toggle('on', x === b));
+    save({ polling: { poll_interval_ms: Number(b.dataset.poll) } });
+  });
+  $('#set-reset').addEventListener('click', async () => {
+    if (!confirm('Reset all settings to their defaults? config.toml is backed up first; aliases, ignores, timezone and theme are kept.')) return;
+    try { const r = await post('/api/settings/reset', {}); toast(`Defaults restored · backup at ${r.backup}`); metricsSig = ''; savedMtime = r.settings.config_mtime; render(); } catch (e) { toast(e.message, true); }
+  });
+  const busy = async (btn, fn) => { btn.disabled = true; try { await fn(); } catch (e) { toast(e.message, true); } finally { btn.disabled = false; } };
+  $('#set-mapply').addEventListener('click', (e) => busy(e.currentTarget, async () => {
+    const r = await post('/api/settings/mangohud/apply', {});
+    toast(r.backup ? `MangoHud.conf updated · old file saved as ${r.backup.split('/').pop()}` : 'MangoHud.conf written');
+    loadSettingsStatus();
+  }));
+  $('#set-ingest').addEventListener('click', (e) => busy(e.currentTarget, async () => {
+    const r = await post('/api/settings/mangohud/ingest', {});
+    const rp = r.report;
+    toast(`${rp.ingested} ingested · ${rp.waiting} still being written · ${rp.unmatched} unmatched${rp.deleted ? ` · ${rp.deleted} cleaned up` : ''}`);
+    loadSettingsStatus();
+  }));
+  $('#set-stores').addEventListener('click', (e) => busy(e.currentTarget, async () => {
+    const r = await post('/api/settings/stores/import', {});
+    gamesCache = null;
+    toast(r.games ? `Imported ${hrs(r.seconds)} across ${r.games} game${r.games === 1 ? '' : 's'}` : 'Nothing new to import');
+  }));
+};
+
 // ---------- command palette ----------
 const pal = $('#palette'), palQ = $('#palette-q'), palList = $('#palette-list');
 let palItems = [], palSel = 0;
@@ -896,7 +1196,7 @@ async function buildPalette() {
   const games = await allGames().catch(() => []);
   const views = [
     { t: 'Overview', i: 'home', go: '#/' }, { t: 'Library', i: 'grid', go: '#/library' },
-    { t: 'Sessions', i: 'clock', go: '#/sessions' }, { t: 'Manage', i: 'sliders', go: '#/manage' },
+    { t: 'Sessions', i: 'clock', go: '#/sessions' }, { t: 'Manage', i: 'sliders', go: '#/manage' }, { t: 'Settings', i: 'gear', go: '#/settings' },
   ].map((v) => ({ ...v, grp: 'Views', s: score(v.t, q) }));
   const gs = games.filter((g) => g.kind !== 'rollup').map((g) => ({ t: g.name, img: g.icon, x: hrs(g.total_secs), go: gameHref(g.id), grp: 'Games', s: score(g.name, q) }));
   const links = games.filter((g) => g.roblox_url && g.kind === 'roblox').map((g) => ({ t: `Open ${g.name} on Roblox`, i: 'ext', url: g.roblox_url, grp: 'Roblox pages', s: q ? score(g.name, q) * 0.9 : 0 }));

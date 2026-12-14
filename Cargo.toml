@@ -1,6 +1,6 @@
 [package]
 name = "pb-track"
-version = "0.3.0"
+version = "0.4.0"
 license = "MIT"
 description = "Lightweight Linux playtime tracker for Sober (Roblox) and Wine/Proton games"
 edition = "2021"
@@ -19,7 +19,7 @@ reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"
 rusqlite = { version = "0.44.0", features = ["bundled"] }
 serde = { version = "1.0.230", features = ["derive"] }
 serde_json = "1.0.157"
-tokio = { version = "1.54.2", features = ["rt", "macros", "time", "sync", "signal", "net"] }
+tokio = { version = "1.54.2", features = ["rt", "macros", "time", "sync", "signal", "net", "process"] }
 toml = "1.2.3"
 toml_edit = "0.25.21"
 

@@ -48,6 +48,19 @@ pub struct Detected {
     pub runner: Option<&'static str>,
     /// Never tracked, whatever the config says (e.g. OpenDeck plugin helpers).
     pub forced_ignore: Option<&'static str>,
+    /// Detection source for the [sources] toggles: steam, wine, epic,
+    /// heroic_lutris, flatpak_sober, native.
+    pub source: &'static str,
+    /// Store title (Steam appmanifest, Epic manifest), when known.
+    pub title: Option<String>,
+    /// Compatibility tool / runtime, e.g. "GE-Proton9-20", "wine-9.0", "native".
+    pub runtime: Option<String>,
+    /// Processes started for the same launcher game (Lutris/Heroic/Steam/Epic id).
+    pub group: Option<String>,
+    /// Anti-cheat / bootstrap stub: never a game, never sampled.
+    pub stub: bool,
+    /// Found only through a launcher's environment (no explicit config).
+    pub auto_native: bool,
 }
 
 impl Default for Detected {
@@ -63,6 +76,12 @@ impl Default for Detected {
             launcher: "native",
             runner: None,
             forced_ignore: None,
+            source: "native",
+            title: None,
+            runtime: None,
+            group: None,
+            stub: false,
+            auto_native: false,
         }
     }
 }
@@ -70,6 +89,8 @@ impl Default for Detected {
 pub struct Scanner {
     uid: u32,
     cache: HashMap<u32, (u64, Option<Detected>)>,
+    /// Stub processes seen by the last `scan` (excluded from CPU/RAM sampling).
+    pub stub_pids: std::collections::HashSet<u32>,
 }
 
 impl Default for Scanner {
@@ -85,7 +106,7 @@ const STEAM_RUNTIME_DIRS: &[&str] =
 impl Scanner {
     pub fn new() -> Self {
         let uid = std::fs::metadata("/proc/self").map(|m| m.uid()).unwrap_or(0);
-        Scanner { uid, cache: HashMap::new() }
+        Scanner { uid, cache: HashMap::new(), stub_pids: Default::default() }
     }
 
     /// Drop cached classifications (call after the config changes).
@@ -138,18 +159,40 @@ impl Scanner {
 
     /// Games to track right now, filtered by the config and de-duplicated by key.
     pub fn scan(&mut self, cfg: &Config) -> Vec<Detected> {
-        let mut by_key: HashMap<String, Detected> = HashMap::new();
-        for d in self.raw_scan(cfg) {
-            if filter_reason(cfg, &d).is_some() {
-                continue;
-            }
-            let pid = d.pid;
-            by_key.entry(d.key.clone()).or_insert(d).pids.push(pid);
-        }
-        let mut v: Vec<Detected> = by_key.into_values().collect();
-        v.sort_by(|a, b| a.key.cmp(&b.key));
-        v
+        let raw = self.raw_scan(cfg);
+        self.stub_pids = raw.iter().filter(|d| d.stub).map(|d| d.pid).collect();
+        group_detections(raw.into_iter().filter(|d| filter_reason(cfg, d).is_none()).collect())
     }
+}
+
+/// One entry per key with every pid; launcher-started native helpers that share
+/// a launcher group with a real game fold into it, and several native binaries of
+/// one group fold into the lowest pid's key (stable while the game runs).
+pub fn group_detections(list: Vec<Detected>) -> Vec<Detected> {
+    let mut by_key: HashMap<String, Detected> = HashMap::new();
+    let mut list = list;
+    list.sort_by_key(|d| (d.auto_native, d.pid));
+    let mut group_owner: HashMap<String, String> = HashMap::new();
+    for d in list {
+        let pid = d.pid;
+        let key = match (&d.group, d.auto_native) {
+            (Some(g), true) => group_owner.get(g).cloned().unwrap_or_else(|| d.key.clone()),
+            _ => d.key.clone(),
+        };
+        if let Some(g) = &d.group {
+            group_owner.entry(g.clone()).or_insert_with(|| key.clone());
+        }
+        let e = by_key.entry(key).or_insert(d);
+        if !e.pids.contains(&pid) {
+            e.pids.push(pid);
+        }
+    }
+    let mut v: Vec<Detected> = by_key.into_values().collect();
+    for d in &mut v {
+        d.pids.sort_unstable();
+    }
+    v.sort_by(|a, b| a.key.cmp(&b.key));
+    v
 }
 
 /// Why a candidate is not tracked, if it isn't.
@@ -160,8 +203,18 @@ pub fn filter_reason(cfg: &Config, d: &Detected) -> Option<&'static str> {
     if d.kind == Kind::Roblox {
         return (!cfg.track_roblox).then_some("track_roblox = false");
     }
-    if d.is_steam && cfg.exclude_steam {
-        return Some("Steam game (exclude_steam = true)");
+    if d.is_steam && !cfg.steam_enabled() {
+        return Some("Steam game (Steam source off / exclude_steam = true)");
+    }
+    if !cfg.source_enabled(d.source) {
+        return Some(match d.source {
+            "wine" => "Wine/Proton source off",
+            "epic" => "Epic source off",
+            "heroic_lutris" => "Heroic/Lutris source off",
+            "flatpak_sober" => "Flatpak/Sober source off",
+            "native" => "Native source off",
+            _ => "source off",
+        });
     }
     if cfg.is_user_ignored(&d.key, &d.raw_name) {
         return Some("ignored in config");
@@ -265,33 +318,214 @@ fn env_says_steam(env: &[(String, String)]) -> bool {
     })
 }
 
-/// Classify a process and tag it with its launcher / runner.
+/// Classify a process and tag it with its launcher / runner / source.
 pub fn classify(pid: u32, cmdline: &[u8], cfg: &Config) -> Option<Detected> {
     let mut d = classify_inner(pid, cmdline, cfg)?;
+    let args = split_args(cmdline);
     let joined = String::from_utf8_lossy(cmdline).replace('\\', "/").to_ascii_lowercase();
     if joined.contains("/.config/opendeck/plugins/") || d.exe_path.replace('\\', "/").to_ascii_lowercase().contains("/.config/opendeck/plugins/") {
         d.forced_ignore = Some("OpenDeck plugin helper");
     }
+    if d.kind != Kind::Roblox && crate::config::is_stub(&d.raw_name) {
+        d.stub = true;
+        d.forced_ignore = Some("anti-cheat / bootstrap stub");
+    }
+    if d.kind == Kind::Roblox {
+        d.launcher = "roblox";
+        d.source = "flatpak_sober";
+        d.runtime = Some("sober".into());
+        return Some(d);
+    }
+    let env = read_environ(pid);
+    let anc = ancestor_args(pid);
+    let names = ancestor_names_of(&anc);
+    let (launcher, runner) = detect_launcher(&d.exe_path, &env, &names);
+    let steam_id = steam_app_id(&env, &anc);
+    d.group = env_group(&env, steam_id, &args);
+    d.runtime = detect_runtime(&env, &anc, d.kind);
+    let epic_app = crate::stores::epic_app_arg(&args).or_else(|| anc.iter().find_map(|a| crate::stores::epic_app_arg(a)));
+    let epic = d.kind == Kind::Wine
+        && (epic_app.is_some()
+            || names.iter().any(|n| n.starts_with("epicgameslauncher"))
+            || env.iter().any(|(k, _)| k.starts_with("LEGENDARY_"))
+            || env_val(&env, "HEROIC_APP_SOURCE").is_some_and(|v| v == "epic" || v == "legendary")
+            || d.exe_path.replace('\\', "/").to_ascii_lowercase().contains("/epic games/"));
+    let gog = env_val(&env, "HEROIC_APP_SOURCE").is_some_and(|v| v == "gog");
     match d.kind {
-        Kind::Roblox => d.launcher = "roblox",
+        Kind::Roblox => {}
         Kind::Steam => {
             d.launcher = "steam";
             d.runner = Some("steam");
+            d.source = "steam";
+            d.title = crate::stores::steam_app_by_dir(&d.raw_name)
+                .or_else(|| steam_id.and_then(crate::stores::steam_app_by_id))
+                .map(|a| a.name);
         }
-        Kind::Native => d.launcher = "native",
-        Kind::Wine => {
-            let env = read_environ(pid);
-            let ancestors = ancestor_names(pid);
-            let (launcher, runner) = detect_launcher(&d.exe_path, &env, &ancestors);
-            d.launcher = if d.is_steam { "steam" } else { launcher };
+        Kind::Native | Kind::Wine => {
+            if d.kind == Kind::Wine {
+                d.is_steam = d.is_steam || steam_id.is_some();
+            } else if steam_id.is_some() {
+                d.is_steam = true;
+            }
             d.runner = if d.is_steam { Some("steam") } else { runner };
+            d.launcher = if d.is_steam {
+                "steam"
+            } else if epic {
+                "epic"
+            } else if gog {
+                "gog"
+            } else if d.kind == Kind::Wine {
+                launcher
+            } else {
+                "native"
+            };
+            d.source = if d.is_steam {
+                "steam"
+            } else if epic {
+                "epic"
+            } else if matches!(d.runner, Some("heroic") | Some("lutris")) {
+                "heroic_lutris"
+            } else if d.kind == Kind::Native && is_flatpak(pid, &env) {
+                "flatpak_sober"
+            } else if d.kind == Kind::Wine {
+                "wine"
+            } else {
+                "native"
+            };
+            if d.is_steam {
+                d.title = steam_id.and_then(crate::stores::steam_app_by_id).map(|a| a.name);
+            } else if epic {
+                let prefix = env_val(&env, "WINEPREFIX");
+                let games = crate::stores::epic_games(prefix.as_deref());
+                d.title = crate::stores::epic_match(&games, epic_app.as_deref(), &d.exe_path)
+                    .map(|g| g.title.clone())
+                    .filter(|t| !t.is_empty());
+                if d.group.is_none() {
+                    d.group = epic_app.map(|a| format!("epic:{}", a.to_lowercase()));
+                }
+            }
         }
     }
     Some(d)
 }
 
-/// argv[0] basenames of the parent chain (closest first), lowercased.
-pub fn ancestor_names(pid: u32) -> Vec<String> {
+fn env_val(env: &[(String, String)], k: &str) -> Option<String> {
+    env.iter().find(|(ek, _)| ek == k).map(|(_, v)| v.clone()).filter(|v| !v.is_empty())
+}
+
+fn is_flatpak(pid: u32, env: &[(String, String)]) -> bool {
+    env_val(env, "FLATPAK_ID").is_some() || std::path::Path::new(&format!("/proc/{pid}/root/.flatpak-info")).exists()
+}
+
+/// A real Steam app id from SteamAppId or a `reaper SteamLaunch AppId=N` ancestor.
+fn steam_app_id(env: &[(String, String)], anc: &[Vec<String>]) -> Option<u64> {
+    let ok = |id: u64| id > 0 && id < 0x8000_0000;
+    if env_says_steam(env) {
+        for k in ["SteamAppId", "STEAM_COMPAT_APP_ID"] {
+            if let Some(id) = env_val(env, k).and_then(|v| v.parse::<u64>().ok()).filter(|i| ok(*i)) {
+                return Some(id);
+            }
+        }
+    }
+    let wrapped = env.iter().any(|(k, _)| k.starts_with("UMU_") || k.starts_with("LUTRIS_") || k.starts_with("HEROIC"));
+    if wrapped {
+        return None;
+    }
+    anc.iter()
+        .filter(|a| a.iter().any(|x| x == "SteamLaunch"))
+        .find_map(|a| a.iter().find_map(|x| x.strip_prefix("AppId=")?.parse::<u64>().ok()))
+        .filter(|i| ok(*i))
+}
+
+/// A launcher's id for the game this process belongs to.
+fn env_group(env: &[(String, String)], steam: Option<u64>, args: &[String]) -> Option<String> {
+    if let Some(v) = env_val(env, "LUTRIS_GAME_UUID") {
+        return Some(format!("lutris:{v}"));
+    }
+    if let Some(v) = env_val(env, "HEROIC_APP_NAME") {
+        return Some(format!("heroic:{}", v.to_lowercase()));
+    }
+    if let Some(id) = steam {
+        return Some(format!("steam:{id}"));
+    }
+    crate::stores::epic_app_arg(args).map(|a| format!("epic:{}", a.to_lowercase()))
+}
+
+/// Proton / Wine build the game runs on, from its environment and parents.
+pub fn detect_runtime(env: &[(String, String)], anc: &[Vec<String>], kind: Kind) -> Option<String> {
+    let from_dir = |p: &str| -> Option<String> {
+        let p = p.trim_end_matches('/');
+        let dir = std::path::Path::new(p);
+        // "Proton - Experimental" and friends: the version file says more.
+        if let Ok(v) = std::fs::read_to_string(dir.join("version")) {
+            if let Some(tok) = v.split_whitespace().nth(1) {
+                if !tok.is_empty() {
+                    return Some(tok.to_string());
+                }
+            }
+        }
+        dir.file_name().map(|n| n.to_string_lossy().to_string()).filter(|n| !n.is_empty())
+    };
+    if let Some(p) = env_val(env, "PROTONPATH") {
+        if p.contains('/') {
+            return from_dir(&p);
+        }
+        return Some(p); // umu: PROTONPATH=GE-Proton
+    }
+    if let Some(p) = env_val(env, "STEAM_COMPAT_TOOL_PATHS") {
+        let first = p.split(':').find(|x| {
+            let l = x.to_ascii_lowercase();
+            l.contains("proton") || l.contains("compatibilitytools.d")
+        });
+        if let Some(f) = first {
+            return from_dir(f);
+        }
+    }
+    if let Some(w) = env_val(env, "WINELOADER") {
+        // .../wine-ge-8-26-x86_64/bin/wine → wine-ge-8-26-x86_64
+        let parts: Vec<&str> = w.split('/').collect();
+        if let Some(i) = parts.iter().rposition(|p| *p == "bin") {
+            if i > 0 {
+                let name = parts[i - 1];
+                if name == "files" || name == "dist" {
+                    if i > 1 {
+                        return from_dir(&parts[..i - 1].join("/"));
+                    }
+                } else if name != "usr" {
+                    return Some(name.to_string());
+                }
+            }
+        }
+    }
+    for a in anc {
+        for x in a {
+            let l = x.replace('\\', "/");
+            for marker in ["/compatibilitytools.d/", "/steamapps/common/"] {
+                if let Some(i) = l.find(marker) {
+                    let rest = &l[i + marker.len()..];
+                    let name = rest.split('/').next().unwrap_or("");
+                    if name.to_ascii_lowercase().contains("proton") {
+                        return from_dir(&l[..i + marker.len() + name.len()]);
+                    }
+                }
+            }
+            if let Some(i) = l.find("/runners/wine/") {
+                let name = l[i + 14..].split('/').next().unwrap_or("");
+                if !name.is_empty() {
+                    return Some(name.to_string());
+                }
+            }
+        }
+    }
+    match kind {
+        Kind::Wine => Some("wine".into()),
+        Kind::Native | Kind::Steam => Some("native".into()),
+        Kind::Roblox => Some("sober".into()),
+    }
+}
+
+/// Full argument lists of the parent chain (closest first).
+pub fn ancestor_args(pid: u32) -> Vec<Vec<String>> {
     let mut out = Vec::new();
     let mut cur = pid;
     for _ in 0..24 {
@@ -300,18 +534,31 @@ pub fn ancestor_names(pid: u32) -> Vec<String> {
             break;
         }
         if let Ok(c) = std::fs::read(format!("/proc/{pp}/cmdline")) {
-            let args = split_args(&c);
-            if let Some(a0) = args.first() {
-                out.push(basename(a0).to_ascii_lowercase());
-            }
-            // Wrappers such as `python3 /usr/bin/lutris` hide behind an interpreter.
-            if let Some(a1) = args.get(1) {
-                out.push(basename(a1).to_ascii_lowercase());
-            }
+            out.push(split_args(&c));
         }
         cur = pp;
     }
     out
+}
+
+fn ancestor_names_of(anc: &[Vec<String>]) -> Vec<String> {
+    let mut out = Vec::new();
+    for args in anc {
+        if let Some(a0) = args.first() {
+            out.push(basename(a0).to_ascii_lowercase());
+        }
+        // Wrappers such as `python3 /usr/bin/lutris` hide behind an interpreter.
+        if let Some(a1) = args.get(1) {
+            out.push(basename(a1).to_ascii_lowercase());
+        }
+    }
+    out
+}
+
+/// argv[0] basenames of the parent chain (closest first), lowercased.
+#[allow(dead_code)]
+pub fn ancestor_names(pid: u32) -> Vec<String> {
+    ancestor_names_of(&ancestor_args(pid))
 }
 
 fn parent_pid(pid: u32) -> Option<u32> {
@@ -426,8 +673,8 @@ fn classify_inner(pid: u32, cmdline: &[u8], cfg: &Config) -> Option<Detected> {
         });
     }
 
-    // --- Native games from a Steam library (only matters if exclude_steam = false) ---
-    if !cfg.exclude_steam && base0_l != "steam" && base0_l != "steamwebhelper" {
+    // --- Native games from a Steam library (filtered by the Steam source toggle) ---
+    if base0_l != "steam" && base0_l != "steamwebhelper" && base0_l != "reaper" {
         for a in &args {
             let norm = a.replace('\\', "/");
             if let Some(dir) = steam_common_dir(&norm.to_ascii_lowercase(), &norm) {
@@ -464,7 +711,53 @@ fn classify_inner(pid: u32, cmdline: &[u8], cfg: &Config) -> Option<Detected> {
             });
         }
     }
-    None
+
+    // --- Native binaries started by Lutris / Heroic (their environment says so) ---
+    auto_native(pid, &args)
+}
+
+/// Interpreters, wrappers and launcher plumbing that are never the game itself.
+const NOT_GAMES: &[&str] = &[
+    "sh", "bash", "dash", "zsh", "fish", "env", "python", "python3", "perl", "lua", "timeout", "nohup",
+    "gamemoderun", "gamemoded", "gamescope", "gamescope-wl", "mangohud", "mangoapp", "mangohud-dlsym",
+    "obs-gamecapture", "strace", "gdb", "xdg-open", "xdg-desktop-portal", "dbus-daemon", "dbus-launch",
+    "bwrap", "flatpak", "flatpak-spawn", "steam", "reaper", "pressure-vessel-wrap", "pressure-vessel-adverb",
+    "srt-bwrap", "steam-runtime-launcher-service", "umu-run", "umu", "legendary", "gogdl", "nile", "comet",
+    "heroic", "lutris", "lutris-wrapper", "electron", "chrome_crashpad_handler", "winetricks", "zenity",
+    "cabextract", "7z", "unzip", "wineserver", "wine", "wine64", "wine-preloader", "wine64-preloader",
+    "xrandr", "pulseaudio", "pipewire", "sleep", "cat", "tee", "grep", "sed", "awk", "ps", "pgrep",
+];
+
+fn auto_native(pid: u32, args: &[String]) -> Option<Detected> {
+    let env = read_environ(pid);
+    let group = env_val(&env, "LUTRIS_GAME_UUID")
+        .map(|v| format!("lutris:{v}"))
+        .or_else(|| env_val(&env, "HEROIC_APP_NAME").map(|v| format!("heroic:{}", v.to_lowercase())))?;
+    let exe = std::fs::read_link(format!("/proc/{pid}/exe")).ok()?;
+    let exe_s = exe.to_string_lossy().to_string();
+    let b = basename(&exe_s).to_string();
+    let bl = b.to_ascii_lowercase();
+    let a0 = args.first().map(|a| basename(a).to_ascii_lowercase()).unwrap_or_default();
+    if NOT_GAMES.contains(&bl.as_str()) || NOT_GAMES.contains(&a0.as_str()) || bl.starts_with("python") || bl.ends_with(".so") {
+        return None;
+    }
+    let el = exe_s.to_ascii_lowercase();
+    let system = ["/usr/", "/bin/", "/sbin/", "/lib", "/opt/heroic", "/app/bin/heroic", "/nix/store/"];
+    let plumbing = ["/runners/", "/compatibilitytools.d/", "/steam-runtime", "pressure-vessel", "/umu/", "/proton", "/tools/"];
+    if system.iter().any(|p| el.starts_with(p)) || plumbing.iter().any(|p| el.contains(p)) || el.contains(" (deleted)") {
+        return None;
+    }
+    Some(Detected {
+        key: format!("native:{bl}"),
+        raw_name: b,
+        kind: Kind::Native,
+        exe_path: exe_s,
+        is_steam: false,
+        pid,
+        group: Some(group),
+        auto_native: true,
+        ..Default::default()
+    })
 }
 
 #[cfg(test)]
@@ -561,5 +854,73 @@ mod tests {
         assert!(c(&["flatpak", "update", "org.vinegarhq.Sober"]).is_none());
         assert!(c(&["ls", "/home/u/.var/app/org.vinegarhq.Sober/data"]).is_none());
         assert!(c(&["bash", "-c", "tail -f ~/.var/app/org.vinegarhq.Sober/x.log"]).is_none());
+    }
+
+    #[test]
+    fn stubs_and_sources() {
+        let cfg = Config::default();
+        let base = r"C:\Program Files\Epic Games\Fortnite\FortniteGame\Binaries\Win64\";
+        for stub in ["FortniteLauncher.exe", "FortniteClient-Win64-Shipping_EAC_EOS.exe", "Game_BE.exe", "CrashReportClient.exe", "UnityCrashHandler64.exe"] {
+            let d = c(&[&format!("{base}{stub}")]).unwrap();
+            assert!(d.stub, "{stub} should be a stub");
+            assert!(filter_reason(&cfg, &d).is_some());
+        }
+        let d = c(&[&format!("{base}FortniteClient-Win64-Shipping.exe"), "-epicapp=Fortnite"]).unwrap();
+        assert!(!d.stub);
+        assert_eq!(d.key, "wine:fortniteclient-win64-shipping.exe");
+        assert_eq!((d.launcher, d.source), ("epic", "epic"));
+        assert_eq!(d.group.as_deref(), Some("epic:fortnite"));
+        assert!(filter_reason(&cfg, &d).is_none());
+        assert_eq!(cfg.display_name(&d.key, &d.raw_name), "Fortnite");
+        // Source toggles.
+        let mut off = Config::default();
+        off.sources.epic = false;
+        assert!(filter_reason(&off, &d).is_some());
+        let w = c(&[r"C:\Games\Foo\Foo.exe"]).unwrap();
+        assert_eq!(w.source, "wine");
+        off.sources.wine = false;
+        assert!(filter_reason(&off, &w).is_some());
+        let mut on = Config::default();
+        on.sources.steam = Some(true);
+        let s = c(&[r"Z:\home\u\.local\share\Steam\steamapps\common\Elden Ring\Game\eldenring.exe"]).unwrap();
+        assert_eq!(s.source, "steam");
+        assert!(filter_reason(&on, &s).is_none());
+    }
+
+    #[test]
+    fn grouping() {
+        let mk = |key: &str, pid: u32, group: Option<&str>, auto: bool| Detected {
+            key: key.into(),
+            pid,
+            group: group.map(str::to_string),
+            auto_native: auto,
+            ..Default::default()
+        };
+        let v = group_detections(vec![
+            mk("native:helper", 30, Some("lutris:1"), true),
+            mk("wine:game.exe", 20, Some("lutris:1"), false),
+            mk("wine:game.exe", 21, Some("lutris:1"), false),
+            mk("native:a", 50, Some("heroic:x"), true),
+            mk("native:b", 40, Some("heroic:x"), true),
+        ]);
+        assert_eq!(v.len(), 2);
+        let g = v.iter().find(|d| d.key == "wine:game.exe").unwrap();
+        assert_eq!(g.pids, vec![20, 21, 30]);
+        let n = v.iter().find(|d| d.key == "native:b").unwrap();
+        assert_eq!(n.pids, vec![40, 50]);
+    }
+
+    #[test]
+    fn runtimes() {
+        let e = |k: &str, v: &str| vec![(k.to_string(), v.to_string())];
+        assert_eq!(detect_runtime(&e("PROTONPATH", "/home/u/.local/share/Steam/compatibilitytools.d/GE-Proton9-20"), &[], Kind::Wine).as_deref(), Some("GE-Proton9-20"));
+        assert_eq!(detect_runtime(&e("PROTONPATH", "GE-Proton"), &[], Kind::Wine).as_deref(), Some("GE-Proton"));
+        assert_eq!(detect_runtime(&e("WINELOADER", "/home/u/.local/share/lutris/runners/wine/wine-ge-8-26-x86_64/bin/wine"), &[], Kind::Wine).as_deref(), Some("wine-ge-8-26-x86_64"));
+        let anc = vec![vec!["/x/steamapps/common/Proton 9.0 (Beta)/proton".to_string(), "waitforexitandrun".into()]];
+        assert_eq!(detect_runtime(&[], &anc, Kind::Wine).as_deref(), Some("Proton 9.0 (Beta)"));
+        assert_eq!(detect_runtime(&[], &[], Kind::Native).as_deref(), Some("native"));
+        let anc = vec![vec!["reaper".to_string(), "SteamLaunch".into(), "AppId=730".into(), "--".into()]];
+        assert_eq!(steam_app_id(&[], &anc), Some(730));
+        assert_eq!(steam_app_id(&e("UMU_ID", "x"), &anc), None);
     }
 }

@@ -14,7 +14,7 @@ pub fn db_path() -> PathBuf {
     data_dir().join("pb-track.db")
 }
 
-pub const SCHEMA_VERSION: i64 = 3;
+pub const SCHEMA_VERSION: i64 = 4;
 
 /// v3: per-session performance summaries and a bucketed timeline.
 /// `session_id` is the dashboard id: "a<rowid>" (app) or "r<rowid>" (Roblox).
@@ -49,6 +49,51 @@ CREATE TABLE IF NOT EXISTS telemetry (
     PRIMARY KEY (session_id, offset_sec)
 ) WITHOUT ROWID;
 "#;
+
+/// v4: environment tags per session, ingested MangoHud logs, store playtime
+/// baselines. Columns are added with ALTER TABLE in `migrate`; nothing is dropped.
+const SCHEMA_V4: &str = r#"
+CREATE TABLE IF NOT EXISTS session_env (
+    session_id  TEXT PRIMARY KEY,
+    gpu_name    TEXT,
+    gpu_driver  TEXT,
+    kernel      TEXT,
+    runtime     TEXT,
+    recorded_at INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS mango_files (
+    path        TEXT PRIMARY KEY,
+    session_id  TEXT,
+    status      TEXT NOT NULL,
+    size        INTEGER NOT NULL DEFAULT 0,
+    mtime       INTEGER NOT NULL DEFAULT 0,
+    rows        INTEGER NOT NULL DEFAULT 0,
+    started_at  INTEGER,
+    ended_at    INTEGER,
+    driver      TEXT,
+    kernel      TEXT,
+    stats       TEXT,
+    checked_at  INTEGER NOT NULL DEFAULT 0,
+    ingested_at INTEGER,
+    deleted_at  INTEGER
+);
+CREATE INDEX IF NOT EXISTS mango_files_session ON mango_files(session_id);
+CREATE TABLE IF NOT EXISTS app_baseline (
+    game_key      TEXT NOT NULL,
+    source        TEXT NOT NULL,
+    store_id      TEXT NOT NULL,
+    title         TEXT,
+    seconds       INTEGER NOT NULL,
+    store_seconds INTEGER NOT NULL,
+    last_played   INTEGER,
+    imported_at   INTEGER NOT NULL,
+    PRIMARY KEY (game_key, source, store_id)
+);
+"#;
+
+/// Hardware metrics kept as avg_<name> / peak_<name> in session_perf and as
+/// <name> in telemetry buckets.
+pub const HW_METRICS: &[&str] = &["cpu_mhz", "cpu_temp", "cpu_w", "gpu_mhz", "gpu_mem_mhz", "gpu_temp", "gpu_w", "sys_ram_pct"];
 
 pub struct Db {
     pub conn: Connection,
@@ -150,6 +195,8 @@ pub struct AppGame {
     pub exe_path: Option<String>,
     pub first_seen: i64,
     pub last_seen: i64,
+    pub title: Option<String>,
+    pub source: Option<String>,
 }
 
 /// A timestamped session row. `id` is "a<rowid>" (app) or "r<rowid>" (Roblox experience).
@@ -196,7 +243,8 @@ impl Db {
         let c = &self.conn;
         let version: i64 = c.query_row("PRAGMA user_version", [], |r| r.get(0))?;
         let has_tables: i64 = c.query_row("SELECT COUNT(*) FROM sqlite_master WHERE type = 'table'", [], |r| r.get(0))?;
-        if has_tables > 0 && version < SCHEMA_VERSION {
+        let on_disk = c.path().is_some_and(|p| !p.is_empty());
+        if on_disk && has_tables > 0 && version < SCHEMA_VERSION {
             // Keep an untouched copy of the old schema before changing anything.
             let dir = crate::backup::backup_dir();
             std::fs::create_dir_all(&dir)?;
@@ -249,7 +297,155 @@ impl Db {
             c.execute_batch(&format!("BEGIN; {SCHEMA_V3} PRAGMA user_version = 3; COMMIT;"))
                 .context("migrating database to v3")?;
         }
+        if version < 4 {
+            c.execute_batch("BEGIN")?;
+            let r = (|| -> Result<()> {
+                c.execute_batch(SCHEMA_V4)?;
+                add_column(c, "sessions", "merged_into", "INTEGER")?;
+                add_column(c, "games", "title", "TEXT")?;
+                add_column(c, "games", "source", "TEXT")?;
+                for col in ["p01_low_fps", "median_fps", "high_fps", "frametime_avg_ms", "frametime_p99_ms", "avg_vram_mb"] {
+                    add_column(c, "session_perf", col, "REAL")?;
+                }
+                for m in HW_METRICS {
+                    add_column(c, "session_perf", &format!("avg_{m}"), "REAL")?;
+                    add_column(c, "session_perf", &format!("peak_{m}"), "REAL")?;
+                }
+                add_column(c, "session_perf", "fps_source", "TEXT")?;
+                add_column(c, "session_perf", "mango_ingested", "INTEGER NOT NULL DEFAULT 0")?;
+                add_column(c, "telemetry", "frametime_ms", "REAL")?;
+                for m in HW_METRICS {
+                    add_column(c, "telemetry", m, "REAL")?;
+                }
+                c.execute_batch("PRAGMA user_version = 4")?;
+                Ok(())
+            })();
+            match r {
+                Ok(()) => c.execute_batch("COMMIT")?,
+                Err(e) => {
+                    let _ = c.execute_batch("ROLLBACK");
+                    return Err(e.context("migrating database to v4"));
+                }
+            }
+        }
+        // Idempotent: re-key history recorded under anti-cheat / bootstrap stubs.
+        self.canonicalize_stubs().context("moving stub sessions to the real game")?;
         Ok(())
+    }
+
+    /// Sessions that older versions recorded under a stub (FortniteLauncher.exe,
+    /// Foo_EAC.exe, …) move to the real game binary. Overlapping sessions of the
+    /// two keys are combined into one so no minute counts twice; the absorbed rows
+    /// stay in the table, marked `merged_into`, and are left out of reports.
+    pub fn canonicalize_stubs(&self) -> Result<usize> {
+        let games: Vec<(String, String, String, Option<String>, Option<String>, i64, i64)> = {
+            let mut st = self.conn.prepare(
+                "SELECT key, raw_name, kind, launcher, runner, first_seen, last_seen FROM games WHERE kind = 'wine'",
+            )?;
+            let rows = st.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?)))?;
+            rows.collect::<std::result::Result<_, _>>()?
+        };
+        let merges: std::collections::HashMap<String, String> = self.app_merges()?.into_iter().collect();
+        let mut moved = 0;
+        for (key, raw, kind, launcher, runner, first, last) in games {
+            if !crate::config::is_stub(&raw) {
+                continue;
+            }
+            // Target: a non-stub game it was merged with (either direction), else the name rule.
+            let partner = merges
+                .get(&key)
+                .cloned()
+                .or_else(|| merges.iter().find(|(_, t)| **t == key).map(|(f, _)| f.clone()))
+                .filter(|k| {
+                    self.conn
+                        .query_row("SELECT raw_name FROM games WHERE key = ?1", [k], |r| r.get::<_, String>(0))
+                        .optional()
+                        .ok()
+                        .flatten()
+                        .is_some_and(|rn| !crate::config::is_stub(&rn))
+                });
+            let (target, target_raw) = match partner {
+                Some(k) => {
+                    let rn: String = self.conn.query_row("SELECT raw_name FROM games WHERE key = ?1", [&k], |r| r.get(0))?;
+                    (k, rn)
+                }
+                None => match crate::config::stub_target(&raw) {
+                    Some(t) => (format!("wine:{}", t.to_lowercase()), t),
+                    None => continue,
+                },
+            };
+            let pending: i64 = self.conn.query_row(
+                "SELECT COUNT(*) FROM sessions WHERE game_key = ?1 AND merged_into IS NULL",
+                [&key],
+                |r| r.get(0),
+            )?;
+            let merge_ok = merges.get(&key) == Some(&target) && !merges.contains_key(&target);
+            if pending == 0 && merge_ok {
+                continue;
+            }
+            let tx = self.conn.unchecked_transaction()?;
+            tx.execute(
+                "INSERT INTO games(key, raw_name, kind, exe_path, first_seen, last_seen, launcher, runner)
+                 VALUES (?1, ?2, ?3, NULL, ?4, ?5, ?6, ?7)
+                 ON CONFLICT(key) DO UPDATE SET first_seen = MIN(first_seen, ?4), last_seen = MAX(last_seen, ?5)",
+                params![target, target_raw, kind, first, last, launcher, runner],
+            )?;
+            // Sessions of both keys, ordered, combined where they overlap.
+            let rows: Vec<(i64, i64, Option<i64>, i64, String)> = {
+                let mut st = tx.prepare(
+                    "SELECT id, started_at, ended_at, last_seen, game_key FROM sessions
+                     WHERE game_key IN (?1, ?2) AND merged_into IS NULL ORDER BY started_at, id",
+                )?;
+                let r = st.query_map(params![key, target], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)))?;
+                r.collect::<std::result::Result<_, _>>()?
+            };
+            let mut cur: Option<(i64, i64, Option<i64>, i64)> = None; // keeper id, start, end, last_seen
+            let mut absorbed: Vec<(i64, i64)> = Vec::new();
+            let mut keepers: Vec<(i64, i64, Option<i64>, i64)> = Vec::new();
+            for (id, start, end, ls, _) in rows {
+                let end_v = end.unwrap_or(ls);
+                match cur.as_mut() {
+                    Some(c) if start < c.2.unwrap_or(c.3).max(c.3) => {
+                        // Overlaps the running cluster.
+                        c.2 = match (c.2, end) {
+                            (Some(a), Some(b)) => Some(a.max(b)),
+                            _ => None,
+                        };
+                        c.3 = c.3.max(ls).max(end_v);
+                        absorbed.push((id, c.0));
+                    }
+                    _ => {
+                        if let Some(c) = cur.take() {
+                            keepers.push(c);
+                        }
+                        cur = Some((id, start, end, ls.max(end_v)));
+                    }
+                }
+            }
+            if let Some(c) = cur.take() {
+                keepers.push(c);
+            }
+            for (id, _start, end, ls) in &keepers {
+                tx.execute(
+                    "UPDATE sessions SET game_key = ?2, ended_at = ?3, last_seen = ?4 WHERE id = ?1",
+                    params![id, target, end, ls],
+                )?;
+            }
+            for (id, into) in &absorbed {
+                tx.execute("UPDATE sessions SET merged_into = ?2 WHERE id = ?1", params![id, into])?;
+            }
+            moved += keepers.len() + absorbed.len();
+            // The stub now points at the real game, never the other way round.
+            tx.execute("DELETE FROM app_merge WHERE from_key = ?1", [&target])?;
+            tx.execute("UPDATE app_merge SET into_key = ?2 WHERE into_key = ?1", params![key, target])?;
+            tx.execute(
+                "INSERT INTO app_merge(from_key, into_key) VALUES (?1, ?2) ON CONFLICT(from_key) DO UPDATE SET into_key = ?2",
+                params![key, target],
+            )?;
+            tx.commit()?;
+            eprintln!("pb-track: moved {} session(s) of {raw} to {target_raw}", keepers.len() + absorbed.len());
+        }
+        Ok(moved)
     }
 
     pub fn meta_set(&self, k: &str, v: &str) -> Result<()> {
@@ -295,6 +491,70 @@ impl Db {
         Ok(())
     }
 
+    /// Store title and detection source learned at runtime (kept when unknown).
+    pub fn set_game_meta(&self, key: &str, title: Option<&str>, source: Option<&str>) -> Result<()> {
+        self.conn.execute(
+            "UPDATE games SET title = COALESCE(?2, title), source = COALESCE(?3, source) WHERE key = ?1",
+            params![key, title, source],
+        )?;
+        Ok(())
+    }
+
+    /// (raw_name, title) of a game.
+    pub fn game_names(&self, key: &str) -> Result<Option<(String, Option<String>)>> {
+        Ok(self
+            .conn
+            .query_row("SELECT raw_name, title FROM games WHERE key = ?1", [key], |r| Ok((r.get(0)?, r.get(1)?)))
+            .optional()?)
+    }
+
+    /// Lowercased executable stems of a game and of everything merged into it
+    /// (for matching MangoHud log names).
+    pub fn exe_stems(&self, key: &str) -> Result<Vec<String>> {
+        let mut st = self.conn.prepare(
+            "SELECT raw_name FROM games WHERE key = ?1 OR key IN (SELECT from_key FROM app_merge WHERE into_key = ?1)",
+        )?;
+        let rows = st.query_map([key], |r| r.get::<_, String>(0))?;
+        let mut v: Vec<String> = rows
+            .filter_map(|r| r.ok())
+            .filter(|n| !crate::config::is_stub(n))
+            .map(|n| crate::util::stem(&n).to_lowercase())
+            .filter(|n| !n.is_empty())
+            .collect();
+        v.sort();
+        v.dedup();
+        Ok(v)
+    }
+
+    // ---------------- store playtime (Heroic / Lutris) ----------------
+
+    pub fn upsert_app_baseline(&self, key: &str, source: &str, store_id: &str, title: &str, seconds: i64, store_seconds: i64, last: Option<i64>) -> Result<()> {
+        self.conn.execute(
+            "INSERT INTO app_baseline(game_key, source, store_id, title, seconds, store_seconds, last_played, imported_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+             ON CONFLICT(game_key, source, store_id) DO UPDATE SET title = ?4, seconds = ?5, store_seconds = ?6,
+                 last_played = ?7, imported_at = ?8",
+            params![key, source, store_id, title, seconds, store_seconds, last, crate::util::now()],
+        )?;
+        Ok(())
+    }
+
+    pub fn app_baseline_rows(&self) -> Result<Vec<(String, String, i64)>> {
+        let mut st = self.conn.prepare("SELECT game_key, source, seconds FROM app_baseline WHERE seconds > 0")?;
+        let rows = st.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
+        Ok(rows.collect::<std::result::Result<_, _>>()?)
+    }
+
+    /// Live-tracked seconds of a game (and of keys merged into it).
+    pub fn tracked_secs(&self, key: &str) -> Result<i64> {
+        Ok(self.conn.query_row(
+            "SELECT COALESCE(SUM(COALESCE(ended_at, last_seen) - started_at), 0) FROM sessions
+             WHERE merged_into IS NULL AND (game_key = ?1 OR game_key IN (SELECT from_key FROM app_merge WHERE into_key = ?1))",
+            [key],
+            |r| r.get(0),
+        )?)
+    }
+
     pub fn start_session(&self, key: &str, now: i64) -> Result<i64> {
         self.conn.execute(
             "INSERT INTO sessions(game_key, started_at, last_seen, source) VALUES (?1, ?2, ?2, 'live')",
@@ -321,7 +581,7 @@ impl Db {
         Ok(self
             .conn
             .query_row(
-                "SELECT id, started_at FROM sessions WHERE game_key = ?1 AND source = 'live'
+                "SELECT id, started_at FROM sessions WHERE game_key = ?1 AND source = 'live' AND merged_into IS NULL
                  AND ended_at IS NOT NULL AND ended_at >= ?2 ORDER BY ended_at DESC LIMIT 1",
                 params![key, since],
                 |r| Ok((r.get(0)?, r.get(1)?)),
@@ -346,7 +606,7 @@ impl Db {
 
     pub fn app_games(&self) -> Result<Vec<AppGame>> {
         let mut st = self.conn.prepare(
-            "SELECT key, raw_name, kind, COALESCE(launcher, 'wine'), runner, exe_path, first_seen, last_seen FROM games",
+            "SELECT key, raw_name, kind, COALESCE(launcher, 'wine'), runner, exe_path, first_seen, last_seen, title, source FROM games",
         )?;
         let rows = st.query_map([], |r| {
             Ok(AppGame {
@@ -358,6 +618,8 @@ impl Db {
                 exe_path: r.get(5)?,
                 first_seen: r.get(6)?,
                 last_seen: r.get(7)?,
+                title: r.get(8)?,
+                source: r.get(9)?,
             })
         })?;
         Ok(rows.collect::<std::result::Result<_, _>>()?)
@@ -699,7 +961,7 @@ impl Db {
         let mut out = Vec::new();
         {
             let mut st = self.conn.prepare(
-                "SELECT id, game_key, started_at, ended_at, last_seen, source FROM sessions",
+                "SELECT id, game_key, started_at, ended_at, last_seen, source FROM sessions WHERE merged_into IS NULL",
             )?;
             let rows = st.query_map([], |r| {
                 Ok(RawSession {
@@ -864,5 +1126,70 @@ mod tests {
         db.end_rsession(id, 200, 0).unwrap();
         assert_eq!(db.recent_ended_rsession(g, 200 - 90).unwrap(), Some((id, 100)));
         assert_eq!(db.recent_ended_rsession(g, 201).unwrap(), None);
+    }
+
+    #[test]
+    fn stub_sessions_move_without_double_counting() {
+        let db = test_db();
+        let launcher = "wine:fortnitelauncher.exe";
+        let ship = "wine:fortniteclient-win64-shipping.exe";
+        db.upsert_game(launcher, "FortniteLauncher.exe", "wine", "x", "epic", Some("heroic"), 100).unwrap();
+        db.upsert_game(ship, "FortniteClient-Win64-Shipping.exe", "wine", "y", "epic", Some("heroic"), 100).unwrap();
+        // An old merge in the wrong direction.
+        db.merge_apps(ship, launcher).unwrap();
+        let s = |k: &str, a: i64, b: i64| {
+            let id = db.start_session(k, a).unwrap();
+            db.end_session(id, b, 0).unwrap();
+            id
+        };
+        let l1 = s(launcher, 1000, 2000);
+        let _s1 = s(ship, 1010, 2100); // overlaps l1
+        let l2 = s(launcher, 5000, 6000); // alone
+        let total_before = 2100 - 1000 + 1000;
+        db.canonicalize_stubs().unwrap();
+        let rows = db.all_sessions().unwrap();
+        assert_eq!(rows.len(), 2);
+        assert!(rows.iter().all(|r| r.app_key.as_deref() == Some(ship)));
+        let total: i64 = rows.iter().map(|r| r.ended_at.unwrap() - r.started_at).sum();
+        assert_eq!(total, total_before);
+        assert!(rows.iter().any(|r| r.id == format!("a{l1}") && r.started_at == 1000 && r.ended_at == Some(2100)));
+        assert!(rows.iter().any(|r| r.id == format!("a{l2}")));
+        // Nothing deleted: the absorbed row is still there.
+        let n: i64 = db.conn.query_row("SELECT COUNT(*) FROM sessions", [], |r| r.get(0)).unwrap();
+        assert_eq!(n, 3);
+        let merges = db.app_merges().unwrap();
+        assert_eq!(merges, vec![(launcher.to_string(), ship.to_string())]);
+        // Idempotent.
+        assert_eq!(db.canonicalize_stubs().unwrap(), 0);
+        assert_eq!(db.all_sessions().unwrap().len(), 2);
+        assert_eq!(db.exe_stems(ship).unwrap(), vec!["fortniteclient-win64-shipping".to_string()]);
+    }
+
+    #[test]
+    fn v3_database_upgrades_in_place() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(SCHEMA_V1).unwrap();
+        let db = Db { conn };
+        // Pretend v3: create v2/v3 tables, a session with telemetry, and set the version.
+        db.conn.execute_batch(SCHEMA_V2).unwrap();
+        add_column(&db.conn, "games", "launcher", "TEXT").unwrap();
+        add_column(&db.conn, "games", "runner", "TEXT").unwrap();
+        add_column(&db.conn, "sessions", "source", "TEXT NOT NULL DEFAULT 'live'").unwrap();
+        add_column(&db.conn, "roblox_sessions", "source", "TEXT NOT NULL DEFAULT 'live'").unwrap();
+        db.conn.execute_batch(SCHEMA_V3).unwrap();
+        db.conn.execute_batch("PRAGMA user_version = 3").unwrap();
+        db.upsert_game("wine:a.exe", "A.exe", "wine", "a", "wine", None, 1).unwrap();
+        let id = db.start_session("wine:a.exe", 10).unwrap();
+        db.end_session(id, 100, 0).unwrap();
+        db.conn.execute("INSERT INTO session_perf(session_id, avg_fps, updated_at) VALUES ('a1', 60, 1)", []).unwrap();
+        db.migrate().unwrap();
+        db.migrate().unwrap();
+        let v: i64 = db.conn.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
+        assert_eq!(v, 4);
+        assert_eq!(db.all_sessions().unwrap().len(), 1);
+        let f: f64 = db.conn.query_row("SELECT avg_fps FROM session_perf WHERE session_id = 'a1'", [], |r| r.get(0)).unwrap();
+        assert_eq!(f, 60.0);
+        assert!(has_column(&db.conn, "telemetry", "gpu_temp").unwrap());
+        assert!(has_column(&db.conn, "session_perf", "mango_ingested").unwrap());
     }
 }

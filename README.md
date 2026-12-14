@@ -3,8 +3,10 @@
 A lightweight playtime tracker for Linux, written in Rust. It runs as a systemd user service, stores everything in a local SQLite database and serves a dashboard at **http://127.0.0.1:7842**.
 
 - **Roblox via Sober** (`org.vinegarhq.Sober`): tracks every experience you join. Several place ids can be grouped into one game.
-- **Wine/Proton games** from the EA App, Ubisoft Connect, Battle.net, Heroic, Lutris and Bottles. Each game is tagged by launcher. Launcher UIs, crash handlers, anti-cheat bootstrappers, Wine helpers and OpenDeck plugins are ignored. Steam games are skipped by default.
-- **Telemetry** while you play: FPS, game CPU %, RAM, and GPU % / VRAM on NVIDIA. It is read in-process from `/proc` and from NVML, which is loaded at runtime.
+- **Games from any launcher:** Steam (native and Proton), Wine/Proton, Epic (EGL inside a Wine prefix, Heroic, Legendary), GOG via Heroic, Lutris, Flatpak, and native Linux games. Each source can be switched off in Settings. Steam is off by default.
+- **One game, not its launcher.** Bootstrappers and anti-cheat or crash stubs (`FortniteLauncher.exe`, `FortniteBootstrapper.exe`, `*_EAC.exe`, `*_EAC_EOS.exe`, `*_BE.exe`, `CrashReportClient.exe`, `UnityCrashHandler*.exe`) are never treated as the game, and are never sampled while the real binary runs. Sessions recorded against a stub by earlier versions are moved to the real game on upgrade, keeping all playtime.
+- **Telemetry** while you play: live and session FPS (average, median, p99 "high", 1% and 0.1% lows), frame time, CPU and GPU load, clocks, temperatures and power, game RAM, system RAM and VRAM. MangoHud's log comes first. Without it, values come from `/proc`, hwmon, RAPL, amdgpu sysfs, or NVML, which is loaded at runtime. Each session is tagged with the GPU driver, kernel and Proton/Wine runtime, so a game's page can compare performance across driver or Proton updates.
+- **Store playtime import:** playtime that Heroic (`timestamp.json`) and Lutris (`pga.db`) recorded before pb-track ran is added as a baseline, never counted twice.
 - Everything is local: no accounts, no CDN, and the dashboard only answers on loopback.
 
 ## Install
@@ -57,11 +59,39 @@ Hours you played before installing pb-track (for example from RoPro) belong in `
 - **Re-importing:** this replaces rows instead of adding them again, and places removed from the file are dropped.
 - **Charts:** baseline hours count toward totals but not toward the habit charts, because they have no timestamps.
 
+## Settings page
+
+**Settings** in the sidebar edits `config.toml` directly. Each change is saved immediately (comments are kept), and the indicator turns to "daemon reloaded" once the daemon has picked it up. The page covers:
+
+- **General:** dashboard title, daemon and systemd status, config export, and reset to defaults (aliases, ignores, timezone and theme are kept; the old file is backed up).
+- **Polling & filtering:** poll interval (250 ms to 5 s, default 1 s), the 90 s relaunch merge window, minimum session length, MangoHud ingestion interval, and the loading/stall filter. By default the filter drops samples below 10 FPS or above 250 ms frame time, and trims the first and last 10 s of each log.
+- **Tracking sources** on/off.
+- **Metric visibility** for every number on the dashboard.
+- **MangoHud:** log folder, `log_interval`, invisible overlay (`alpha=0`), a button that writes those settings into `MangoHud.conf` (backing it up first), auto-cleanup, retention, and cover-art fetching.
+
+## MangoHud
+
+MangoHud gives the most accurate numbers. To set it up, press **Apply helper settings** on the Settings page, or add this to `~/.config/MangoHud/MangoHud.conf` yourself:
+
+```
+output_folder=/home/<you>/mangohud
+log_interval=100
+autostart_log=1
+alpha=0
+background_alpha=0
+```
+
+Then start games with `mangohud %command%` (Steam), or enable MangoHud in Heroic or Lutris.
+
+- **Live:** while you play, the newest log is tailed for the live card. Logs are matched to a game by file name (`<ExeBaseName>_*.csv`).
+- **After the session:** once a log has been quiet for a minute it is read in full and stored with its session. The 1% and 0.1% lows come from MangoHud's `_summary.csv`. A summary low under the loading floor is a loading-screen artefact, so it is replaced by the low computed from the filtered frames.
+- **Cleanup** is off by default. When on, a CSV is deleted only when all of these hold: its session is stored in the database, the file has not changed since it was stored, and it is older than the retention period (at least 24 hours). Logs that never matched a session are never deleted.
+
 ## FPS sources
 
 FPS is never estimated. Without a source it is stored as `NULL` and shown as `—`. Sources are tried in this order:
 
-1. **MangoHud CSV logs.** In `MangoHud.conf`, set `output_folder=~/mangohud_logs` and `autostart_log=1`, or set `[telemetry] mangohud_log_dir`.
+1. **MangoHud CSV logs** (see above). Searched in `~/mangohud`, `~/mangohud_logs`, or `[telemetry] mangohud_log_dir`.
 2. **An external feed.** `POST /api/live/fps` with `{"fps": 144}` and the header `X-PB-Track: 1`, or write the number to `$XDG_RUNTIME_DIR/pb-track/fps`.
 3. **Frame-time lines in Sober's log**, if Sober writes any.
 
@@ -72,6 +102,7 @@ FPS is never estimated. Without a source it is stored as `NULL` and shown as `�
 - **Crashes:** a heartbeat is written every 30 s. After a crash, sessions close at their last heartbeat.
 - **Suspend:** wall clock is compared with the monotonic clock, so suspended time is never counted.
 - **Midnight:** sessions stay whole in the log (for example "23:40 to 01:15 on December 12–13"). For daily totals, streaks, clock and weekday charts and the heatmap, they are split at local midnight in `timezone` (default `Europe/Stockholm`).
+- **Polling:** running games are checked every `poll_interval_ms` (default 1000).
 - **Telemetry storage:** samples are taken every 2 s and stored as 5 s buckets, or 30 s buckets after the first two hours of a session. A game's average FPS is weighted by how long FPS was measured.
 
 ## Theme
@@ -93,8 +124,9 @@ The dashboard follows Pywal / Pywalfox. It reads `$XDG_CACHE_HOME/wal/colors.jso
 
 The API serves JSON on loopback. Requests that change data must send the `X-PB-Track: 1` header.
 
-- **Read:** `GET /api/live`, `/api/theme`, `/api/summary`, `/api/games`, `/api/games/:id`, `/api/sessions`, `/api/sessions/:id/telemetry`, `/api/insights`, `/api/export.json`, `/api/export.csv`, `/media/:file`
-- **Write:** `POST /api/live/fps`, `/api/games/alias`, `/api/games/ignore`, `/api/games/merge`, `/api/games/:id/media`, `/api/sessions/:id/split`, and `DELETE /api/sessions/:id`
+- **Read:** `GET /api/live`, `/api/theme`, `/api/summary`, `/api/games`, `/api/games/:id`, `/api/games/:id/perf` (lifetime stats, groups by driver/runtime, and the baseline-vs-recent `delta`), `/api/sessions`, `/api/sessions/:id/telemetry`, `/api/insights`, `/api/settings`, `/api/settings/status`, `/api/settings/export`, `/api/export.json`, `/api/export.csv`, `/media/:file`
+- **Write:** `POST /api/live/fps`, `/api/games/alias`, `/api/games/ignore`, `/api/games/merge`, `/api/games/:id/media`, `/api/sessions/:id/split`, `DELETE /api/sessions/:id`
+- **Settings:** `PATCH` (or `POST`) `/api/settings` with a partial object, for example `{"polling": {"poll_interval_ms": 500}, "metrics": {"vram": false}}`. It is all-or-nothing: if any value is invalid, nothing is saved and the error says why. Also `POST /api/settings/reset`, `/api/settings/mangohud/apply`, `/api/settings/mangohud/ingest` and `/api/settings/stores/import`.
 
 ## License
 

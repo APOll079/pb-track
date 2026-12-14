@@ -37,6 +37,14 @@ pub fn runtime_dir() -> PathBuf {
 }
 
 /// $XDG_CACHE_HOME or ~/.cache (not pb-track specific).
+/// $XDG_CONFIG_HOME, else ~/.config.
+pub fn config_home() -> PathBuf {
+    std::env::var_os("XDG_CONFIG_HOME")
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute())
+        .unwrap_or_else(|| home_dir().join(".config"))
+}
+
 pub fn cache_dir() -> PathBuf {
     std::env::var_os("XDG_CACHE_HOME")
         .map(PathBuf::from)

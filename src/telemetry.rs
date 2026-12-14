@@ -1,27 +1,30 @@
 //! Low-overhead performance telemetry for active sessions.
 //!
 //! Every `sample_secs` (default 2) while something is being played:
-//! - system CPU% from `/proc/stat`, the game's process-tree CPU% from
-//!   `/proc/<pid>/stat` and its RSS from `/proc/<pid>/status` (`VmRSS`);
-//! - GPU utilisation and VRAM from NVML, loaded at runtime from
-//!   `libnvidia-ml.so.1` (no NVIDIA driver → those values are NULL);
-//! - FPS from, in order: the newest MangoHud CSV log being written, a value
-//!   posted to `/api/live/fps` or written to `$XDG_RUNTIME_DIR/pb-track/fps`,
-//!   or frame-time lines in Sober's log. No source → FPS is NULL, never guessed.
+//! - the game's process-tree CPU% from `/proc/<pid>/stat` and its RSS from
+//!   `/proc/<pid>/status`, never counting anti-cheat / bootstrap stubs;
+//! - FPS, frame time and hardware (CPU %/MHz/°C/W, GPU %/MHz/°C/W, VRAM, RAM)
+//!   from the game's MangoHud CSV log when one is being written, with loading
+//!   stalls and the first seconds of the log filtered out;
+//! - without a MangoHud log: FPS from `/api/live/fps` / the runtime fps file or
+//!   Sober's log, and hardware from light system polling (`hw.rs`, NVML).
+//!   No source → the value is NULL, never guessed.
 //!
 //! Samples are averaged into 5-second buckets (30-second buckets once a
 //! session is older than two hours). Buckets are buffered and written with
 //! the 30-second heartbeat, together with a running per-session summary.
+//! After the session, `mango::ingest` replaces the FPS statistics with exact
+//! values computed from the whole log.
 
 use anyhow::Result;
 use rusqlite::{params, OptionalExtension};
-use serde::Serialize;
+use serde::ser::{Serialize, SerializeMap, Serializer};
 use std::collections::{HashMap, HashSet};
-use std::io::{BufRead, Read, Seek, SeekFrom};
 use std::path::PathBuf;
-use std::time::{Duration, Instant, SystemTime};
+use std::time::{Duration, Instant};
 
-use crate::db::Db;
+use crate::db::{Db, HW_METRICS};
+use crate::mango::{self, Filter, Hist, MangoTail, SysInfo};
 
 pub const BUCKET_SHORT: i64 = 5;
 pub const BUCKET_LONG: i64 = 30;
@@ -30,6 +33,7 @@ pub const LONG_AFTER: i64 = 2 * 3600;
 const FPS_FRESH: Duration = Duration::from_secs(5);
 /// FPS values outside this range are discarded as garbage.
 const FPS_MAX: f64 = 2000.0;
+const NHW: usize = 8;
 
 pub fn fps_file() -> PathBuf {
     crate::util::runtime_dir().join("fps")
@@ -50,14 +54,23 @@ pub fn write_external_fps(fps: f64, game: Option<&str>) -> Result<()> {
     Ok(())
 }
 
+fn r1(v: Option<f64>) -> Option<f64> {
+    v.map(|x| (x * 10.0).round() / 10.0)
+}
+
 // ---------------------------------------------------------------- storage
 
-#[derive(Debug, Clone, Default, Serialize)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct PerfSummary {
     pub avg_fps: Option<f64>,
     pub min_fps: Option<f64>,
     pub max_fps: Option<f64>,
     pub p1_low_fps: Option<f64>,
+    pub p01_low_fps: Option<f64>,
+    pub median_fps: Option<f64>,
+    pub high_fps: Option<f64>,
+    pub frametime_avg_ms: Option<f64>,
+    pub frametime_p99_ms: Option<f64>,
     pub fps_sample_count: i64,
     pub avg_cpu_pct: Option<f64>,
     pub peak_cpu_pct: Option<f64>,
@@ -65,74 +78,158 @@ pub struct PerfSummary {
     pub peak_gpu_pct: Option<f64>,
     pub avg_ram_mb: Option<f64>,
     pub peak_ram_mb: Option<f64>,
+    pub avg_vram_mb: Option<f64>,
     pub peak_vram_mb: Option<f64>,
     pub vram_total_mb: Option<f64>,
+    /// avg / peak of each `HW_METRICS` entry.
+    pub hw_avg: [Option<f64>; NHW],
+    pub hw_peak: [Option<f64>; NHW],
     pub sample_count: i64,
+    pub fps_source: Option<String>,
+    pub mango_ingested: bool,
 }
 
-#[derive(Debug, Clone, Default, Serialize, PartialEq)]
+impl Serialize for PerfSummary {
+    fn serialize<S: Serializer>(&self, s: S) -> std::result::Result<S::Ok, S::Error> {
+        let mut m = s.serialize_map(None)?;
+        m.serialize_entry("avg_fps", &self.avg_fps)?;
+        m.serialize_entry("min_fps", &self.min_fps)?;
+        m.serialize_entry("max_fps", &self.max_fps)?;
+        m.serialize_entry("p1_low_fps", &self.p1_low_fps)?;
+        m.serialize_entry("p01_low_fps", &self.p01_low_fps)?;
+        m.serialize_entry("median_fps", &self.median_fps)?;
+        m.serialize_entry("high_fps", &self.high_fps)?;
+        m.serialize_entry("frametime_avg_ms", &self.frametime_avg_ms)?;
+        m.serialize_entry("frametime_p99_ms", &self.frametime_p99_ms)?;
+        m.serialize_entry("fps_sample_count", &self.fps_sample_count)?;
+        m.serialize_entry("avg_cpu_pct", &self.avg_cpu_pct)?;
+        m.serialize_entry("peak_cpu_pct", &self.peak_cpu_pct)?;
+        m.serialize_entry("avg_gpu_pct", &self.avg_gpu_pct)?;
+        m.serialize_entry("peak_gpu_pct", &self.peak_gpu_pct)?;
+        m.serialize_entry("avg_ram_mb", &self.avg_ram_mb)?;
+        m.serialize_entry("peak_ram_mb", &self.peak_ram_mb)?;
+        m.serialize_entry("avg_vram_mb", &self.avg_vram_mb)?;
+        m.serialize_entry("peak_vram_mb", &self.peak_vram_mb)?;
+        m.serialize_entry("vram_total_mb", &self.vram_total_mb)?;
+        for (i, name) in HW_METRICS.iter().enumerate() {
+            m.serialize_entry(&format!("avg_{name}"), &self.hw_avg[i])?;
+            m.serialize_entry(&format!("peak_{name}"), &self.hw_peak[i])?;
+        }
+        m.serialize_entry("sample_count", &self.sample_count)?;
+        m.serialize_entry("fps_source", &self.fps_source)?;
+        m.serialize_entry("mango_ingested", &self.mango_ingested)?;
+        m.end()
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct Bucket {
     pub offset_sec: i64,
     pub bucket_secs: i64,
     pub fps: Option<f64>,
+    pub frametime_ms: Option<f64>,
     pub cpu_pct: Option<f64>,
     pub gpu_pct: Option<f64>,
     pub ram_mb: Option<f64>,
     pub vram_mb: Option<f64>,
+    pub hw: [Option<f64>; NHW],
 }
 
-const SUMMARY_COLS: &str = "avg_fps, min_fps, max_fps, p1_low_fps, fps_sample_count, avg_cpu_pct, peak_cpu_pct,
-     avg_gpu_pct, peak_gpu_pct, avg_ram_mb, peak_ram_mb, peak_vram_mb, vram_total_mb, sample_count";
+impl Serialize for Bucket {
+    fn serialize<S: Serializer>(&self, s: S) -> std::result::Result<S::Ok, S::Error> {
+        let mut m = s.serialize_map(None)?;
+        m.serialize_entry("offset_sec", &self.offset_sec)?;
+        m.serialize_entry("bucket_secs", &self.bucket_secs)?;
+        m.serialize_entry("fps", &self.fps)?;
+        m.serialize_entry("frametime_ms", &self.frametime_ms)?;
+        m.serialize_entry("cpu_pct", &self.cpu_pct)?;
+        m.serialize_entry("gpu_pct", &self.gpu_pct)?;
+        m.serialize_entry("ram_mb", &self.ram_mb)?;
+        m.serialize_entry("vram_mb", &self.vram_mb)?;
+        for (i, name) in HW_METRICS.iter().enumerate() {
+            m.serialize_entry(*name, &self.hw[i])?;
+        }
+        m.end()
+    }
+}
+
+fn summary_cols() -> String {
+    let mut c = String::from(
+        "avg_fps, min_fps, max_fps, p1_low_fps, p01_low_fps, median_fps, high_fps, frametime_avg_ms, frametime_p99_ms,
+         fps_sample_count, avg_cpu_pct, peak_cpu_pct, avg_gpu_pct, peak_gpu_pct, avg_ram_mb, peak_ram_mb, avg_vram_mb,
+         peak_vram_mb, vram_total_mb, sample_count, fps_source, mango_ingested",
+    );
+    for m in HW_METRICS {
+        c += &format!(", avg_{m}, peak_{m}");
+    }
+    c
+}
 
 fn summary_row(r: &rusqlite::Row, o: usize) -> rusqlite::Result<PerfSummary> {
-    Ok(PerfSummary {
+    let mut s = PerfSummary {
         avg_fps: r.get(o)?,
         min_fps: r.get(o + 1)?,
         max_fps: r.get(o + 2)?,
         p1_low_fps: r.get(o + 3)?,
-        fps_sample_count: r.get(o + 4)?,
-        avg_cpu_pct: r.get(o + 5)?,
-        peak_cpu_pct: r.get(o + 6)?,
-        avg_gpu_pct: r.get(o + 7)?,
-        peak_gpu_pct: r.get(o + 8)?,
-        avg_ram_mb: r.get(o + 9)?,
-        peak_ram_mb: r.get(o + 10)?,
-        peak_vram_mb: r.get(o + 11)?,
-        vram_total_mb: r.get(o + 12)?,
-        sample_count: r.get(o + 13)?,
-    })
+        p01_low_fps: r.get(o + 4)?,
+        median_fps: r.get(o + 5)?,
+        high_fps: r.get(o + 6)?,
+        frametime_avg_ms: r.get(o + 7)?,
+        frametime_p99_ms: r.get(o + 8)?,
+        fps_sample_count: r.get(o + 9)?,
+        avg_cpu_pct: r.get(o + 10)?,
+        peak_cpu_pct: r.get(o + 11)?,
+        avg_gpu_pct: r.get(o + 12)?,
+        peak_gpu_pct: r.get(o + 13)?,
+        avg_ram_mb: r.get(o + 14)?,
+        peak_ram_mb: r.get(o + 15)?,
+        avg_vram_mb: r.get(o + 16)?,
+        peak_vram_mb: r.get(o + 17)?,
+        vram_total_mb: r.get(o + 18)?,
+        sample_count: r.get(o + 19)?,
+        fps_source: r.get(o + 20)?,
+        mango_ingested: r.get::<_, i64>(o + 21)? != 0,
+        ..Default::default()
+    };
+    for i in 0..NHW {
+        s.hw_avg[i] = r.get(o + 22 + 2 * i)?;
+        s.hw_peak[i] = r.get(o + 23 + 2 * i)?;
+    }
+    Ok(s)
 }
 
 pub fn load_summary(db: &Db, sid: &str) -> Result<Option<PerfSummary>> {
     Ok(db
         .conn
-        .query_row(&format!("SELECT {SUMMARY_COLS} FROM session_perf WHERE session_id = ?1"), [sid], |r| summary_row(r, 0))
+        .query_row(&format!("SELECT {} FROM session_perf WHERE session_id = ?1", summary_cols()), [sid], |r| summary_row(r, 0))
         .optional()?)
 }
 
 /// Every summary at once, for reports.
 pub fn all_summaries(db: &Db) -> Result<HashMap<String, PerfSummary>> {
-    let mut st = db.conn.prepare(&format!("SELECT session_id, {SUMMARY_COLS} FROM session_perf"))?;
+    let mut st = db.conn.prepare(&format!("SELECT session_id, {} FROM session_perf", summary_cols()))?;
     let rows = st.query_map([], |r| Ok((r.get::<_, String>(0)?, summary_row(r, 1)?)))?;
     Ok(rows.collect::<std::result::Result<_, _>>()?)
 }
 
+/// Write the live summary. Columns owned by MangoHud ingestion (exact lows,
+/// median, high, frame-time percentiles) are left alone once a log is ingested.
 pub fn store_summary(db: &Db, sid: &str, s: &PerfSummary) -> Result<()> {
-    db.conn.execute(
-        "INSERT INTO session_perf(session_id, avg_fps, min_fps, max_fps, p1_low_fps, fps_sample_count,
-             avg_cpu_pct, peak_cpu_pct, avg_gpu_pct, peak_gpu_pct, avg_ram_mb, peak_ram_mb, peak_vram_mb,
-             vram_total_mb, sample_count, updated_at)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)
-         ON CONFLICT(session_id) DO UPDATE SET avg_fps = ?2, min_fps = ?3, max_fps = ?4, p1_low_fps = ?5,
-             fps_sample_count = ?6, avg_cpu_pct = ?7, peak_cpu_pct = ?8, avg_gpu_pct = ?9, peak_gpu_pct = ?10,
-             avg_ram_mb = ?11, peak_ram_mb = ?12, peak_vram_mb = ?13, vram_total_mb = ?14, sample_count = ?15,
-             updated_at = ?16",
+    let tx = &db.conn;
+    tx.execute(
+        "INSERT INTO session_perf(session_id, updated_at, sample_count) VALUES (?1, ?2, 0) ON CONFLICT(session_id) DO NOTHING",
+        params![sid, crate::util::now()],
+    )?;
+    tx.execute(
+        "UPDATE session_perf SET avg_fps = ?2, min_fps = ?3, max_fps = ?4, fps_sample_count = ?5,
+             avg_cpu_pct = ?6, peak_cpu_pct = ?7, avg_gpu_pct = ?8, peak_gpu_pct = ?9, avg_ram_mb = ?10, peak_ram_mb = ?11,
+             avg_vram_mb = ?12, peak_vram_mb = ?13, vram_total_mb = ?14, sample_count = ?15, fps_source = ?16, updated_at = ?17
+         WHERE session_id = ?1",
         params![
             sid,
             s.avg_fps,
             s.min_fps,
             s.max_fps,
-            s.p1_low_fps,
             s.fps_sample_count,
             s.avg_cpu_pct,
             s.peak_cpu_pct,
@@ -140,41 +237,88 @@ pub fn store_summary(db: &Db, sid: &str, s: &PerfSummary) -> Result<()> {
             s.peak_gpu_pct,
             s.avg_ram_mb,
             s.peak_ram_mb,
+            s.avg_vram_mb,
             s.peak_vram_mb,
             s.vram_total_mb,
             s.sample_count,
+            s.fps_source,
             crate::util::now()
         ],
     )?;
+    tx.execute(
+        "UPDATE session_perf SET p1_low_fps = ?2, p01_low_fps = ?3, median_fps = ?4, high_fps = ?5,
+             frametime_avg_ms = ?6, frametime_p99_ms = ?7 WHERE session_id = ?1 AND mango_ingested = 0",
+        params![sid, s.p1_low_fps, s.p01_low_fps, s.median_fps, s.high_fps, s.frametime_avg_ms, s.frametime_p99_ms],
+    )?;
+    let mut sets = Vec::new();
+    for m in HW_METRICS {
+        sets.push(format!("avg_{m} = ?, peak_{m} = ?"));
+    }
+    let sql = format!("UPDATE session_perf SET {} WHERE session_id = ?", sets.join(", "));
+    let mut vals: Vec<Option<f64>> = Vec::new();
+    for i in 0..NHW {
+        vals.push(s.hw_avg[i]);
+        vals.push(s.hw_peak[i]);
+    }
+    let mut p: Vec<&dyn rusqlite::ToSql> = vals.iter().map(|v| v as &dyn rusqlite::ToSql).collect();
+    p.push(&sid);
+    tx.execute(&sql, p.as_slice())?;
     Ok(())
 }
 
+fn bucket_cols() -> String {
+    let mut c = String::from("offset_sec, bucket_secs, fps, frametime_ms, cpu_pct, gpu_pct, ram_mb, vram_mb");
+    for m in HW_METRICS {
+        c += &format!(", {m}");
+    }
+    c
+}
+
 pub fn store_buckets(db: &Db, sid: &str, rows: &[Bucket]) -> Result<()> {
-    let mut st = db.conn.prepare_cached(
-        "INSERT OR REPLACE INTO telemetry(session_id, offset_sec, bucket_secs, fps, cpu_pct, gpu_pct, ram_mb, vram_mb)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
-    )?;
+    let ph: Vec<String> = (0..(9 + NHW)).map(|i| format!("?{}", i + 1)).collect();
+    let mut st = db.conn.prepare_cached(&format!(
+        "INSERT OR REPLACE INTO telemetry(session_id, {}) VALUES ({})",
+        bucket_cols(),
+        ph.join(", ")
+    ))?;
     for b in rows {
-        st.execute(params![sid, b.offset_sec, b.bucket_secs, b.fps, b.cpu_pct, b.gpu_pct, b.ram_mb, b.vram_mb])?;
+        let mut v: Vec<Box<dyn rusqlite::ToSql>> = vec![
+            Box::new(sid.to_string()),
+            Box::new(b.offset_sec),
+            Box::new(b.bucket_secs),
+            Box::new(b.fps),
+            Box::new(b.frametime_ms),
+            Box::new(b.cpu_pct),
+            Box::new(b.gpu_pct),
+            Box::new(b.ram_mb),
+            Box::new(b.vram_mb),
+        ];
+        for h in b.hw {
+            v.push(Box::new(h));
+        }
+        st.execute(rusqlite::params_from_iter(v.iter().map(|b| b.as_ref())))?;
     }
     Ok(())
 }
 
 pub fn timeline(db: &Db, sid: &str) -> Result<Vec<Bucket>> {
-    let mut st = db.conn.prepare(
-        "SELECT offset_sec, bucket_secs, fps, cpu_pct, gpu_pct, ram_mb, vram_mb FROM telemetry
-         WHERE session_id = ?1 ORDER BY offset_sec",
-    )?;
+    let mut st = db.conn.prepare(&format!("SELECT {} FROM telemetry WHERE session_id = ?1 ORDER BY offset_sec", bucket_cols()))?;
     let rows = st.query_map([sid], |r| {
-        Ok(Bucket {
+        let mut b = Bucket {
             offset_sec: r.get(0)?,
             bucket_secs: r.get(1)?,
             fps: r.get(2)?,
-            cpu_pct: r.get(3)?,
-            gpu_pct: r.get(4)?,
-            ram_mb: r.get(5)?,
-            vram_mb: r.get(6)?,
-        })
+            frametime_ms: r.get(3)?,
+            cpu_pct: r.get(4)?,
+            gpu_pct: r.get(5)?,
+            ram_mb: r.get(6)?,
+            vram_mb: r.get(7)?,
+            hw: [None; NHW],
+        };
+        for i in 0..NHW {
+            b.hw[i] = r.get(8 + i)?;
+        }
+        Ok(b)
     })?;
     Ok(rows.collect::<std::result::Result<_, _>>()?)
 }
@@ -182,13 +326,14 @@ pub fn timeline(db: &Db, sid: &str) -> Result<Vec<Bucket>> {
 pub fn delete(db: &Db, sid: &str) -> Result<()> {
     db.conn.execute("DELETE FROM telemetry WHERE session_id = ?1", [sid])?;
     db.conn.execute("DELETE FROM session_perf WHERE session_id = ?1", [sid])?;
+    db.conn.execute("DELETE FROM session_env WHERE session_id = ?1", [sid])?;
     Ok(())
 }
 
 /// Drop telemetry whose session no longer exists (deleted, too short, purged).
 pub fn prune_orphans(db: &Db) -> Result<usize> {
     let mut n = 0;
-    for t in ["telemetry", "session_perf"] {
+    for t in ["telemetry", "session_perf", "session_env"] {
         n += db.conn.execute(
             &format!(
                 "DELETE FROM {t} WHERE
@@ -201,14 +346,51 @@ pub fn prune_orphans(db: &Db) -> Result<usize> {
     Ok(n)
 }
 
+/// Environment tags of a session (driver, kernel, Proton/runtime).
+#[derive(Debug, Clone, Default, serde::Serialize, PartialEq)]
+pub struct Env {
+    pub gpu_name: Option<String>,
+    pub gpu_driver: Option<String>,
+    pub kernel: Option<String>,
+    pub runtime: Option<String>,
+}
+
+pub fn record_env(db: &Db, sid: &str, e: &Env) -> Result<()> {
+    db.conn.execute(
+        "INSERT INTO session_env(session_id, gpu_name, gpu_driver, kernel, runtime, recorded_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+         ON CONFLICT(session_id) DO UPDATE SET gpu_name = COALESCE(?2, gpu_name), gpu_driver = COALESCE(?3, gpu_driver),
+             kernel = COALESCE(?4, kernel), runtime = COALESCE(?5, runtime)",
+        params![sid, e.gpu_name, e.gpu_driver, e.kernel, e.runtime, crate::util::now()],
+    )?;
+    Ok(())
+}
+
+pub fn load_env(db: &Db, sid: &str) -> Result<Option<Env>> {
+    use rusqlite::OptionalExtension;
+    Ok(db
+        .conn
+        .query_row("SELECT gpu_name, gpu_driver, kernel, runtime FROM session_env WHERE session_id = ?1", [sid], |r| {
+            Ok(Env { gpu_name: r.get(0)?, gpu_driver: r.get(1)?, kernel: r.get(2)?, runtime: r.get(3)? })
+        })
+        .optional()?)
+}
+
+pub fn all_envs(db: &Db) -> Result<HashMap<String, Env>> {
+    let mut st = db.conn.prepare("SELECT session_id, gpu_name, gpu_driver, kernel, runtime FROM session_env")?;
+    let rows = st.query_map([], |r| {
+        Ok((r.get::<_, String>(0)?, Env { gpu_name: r.get(1)?, gpu_driver: r.get(2)?, kernel: r.get(3)?, runtime: r.get(4)? }))
+    })?;
+    Ok(rows.collect::<std::result::Result<_, _>>()?)
+}
+
 /// Summary rebuilt from stored buckets (used after a split). Bucket averages
-/// stand in for raw samples, so peaks and the 1% low are approximations.
+/// stand in for raw samples, so peaks and percentiles are approximations.
 pub fn summary_from_buckets(rows: &[Bucket], sample_secs: i64) -> PerfSummary {
-    let mut a = Accum::default();
+    let mut a = Accum::new(true);
     let per = sample_secs.max(1) as f64;
     for b in rows {
         let w = (b.bucket_secs as f64 / per).max(1.0);
-        a.add_weighted(b, w);
+        a.add_bucket(b, w);
     }
     let mut s = a.summary();
     s.vram_total_mb = None;
@@ -219,6 +401,9 @@ pub fn summary_from_buckets(rows: &[Bucket], sample_secs: i64) -> PerfSummary {
 /// offsets, and rebuild both summaries.
 pub fn split(db: &Db, from: &str, to: &str, cut: i64, sample_secs: i64) -> Result<()> {
     let vram_total = load_summary(db, from)?.and_then(|s| s.vram_total_mb);
+    if let Some(env) = all_envs(db)?.remove(from) {
+        record_env(db, to, &env)?;
+    }
     let rows = timeline(db, from)?;
     if rows.is_empty() {
         return Ok(());
@@ -233,6 +418,8 @@ pub fn split(db: &Db, from: &str, to: &str, cut: i64, sample_secs: i64) -> Resul
         } else {
             let mut s = summary_from_buckets(part, sample_secs);
             s.vram_total_mb = vram_total;
+            // The exact (ingested) statistics described the whole session.
+            db.conn.execute("UPDATE session_perf SET mango_ingested = 0 WHERE session_id = ?1", [sid])?;
             store_summary(db, sid, &s)?;
         }
     }
@@ -256,6 +443,11 @@ impl Stat {
         self.min = Some(self.min.map_or(v, |m| m.min(v)));
         self.max = Some(self.max.map_or(v, |m| m.max(v)));
     }
+    fn opt(&mut self, v: Option<f64>, w: f64) {
+        if let Some(v) = v {
+            self.add(v, w);
+        }
+    }
     fn avg(&self) -> Option<f64> {
         (self.w > 0.0).then(|| self.sum / self.w)
     }
@@ -267,109 +459,121 @@ impl Stat {
     }
 }
 
-/// FPS distribution in 1-FPS bins (0..=FPS_MAX) for the 1% low.
 #[derive(Clone)]
-#[derive(Default)]
-struct Hist(Vec<u32>);
-
-
-impl Hist {
-    fn add(&mut self, fps: f64, n: u32) {
-        if self.0.is_empty() {
-            self.0 = vec![0; FPS_MAX as usize + 1];
-        }
-        let i = (fps.round() as usize).min(self.0.len() - 1);
-        self.0[i] = self.0[i].saturating_add(n);
-    }
-    /// Value below which 1% of the samples fall.
-    fn p1(&self) -> Option<f64> {
-        let total: u64 = self.0.iter().map(|&c| c as u64).sum();
-        if total == 0 {
-            return None;
-        }
-        let want = (total as f64 * 0.01).ceil().max(1.0) as u64;
-        let mut acc = 0u64;
-        for (i, &c) in self.0.iter().enumerate() {
-            acc += c as u64;
-            if acc >= want {
-                return Some(i as f64);
-            }
-        }
-        None
-    }
-}
-
-#[derive(Default, Clone)]
 struct Accum {
     fps: Stat,
     fps_n: i64,
-    hist: Hist,
+    /// Percentile histograms (only for whole-session totals).
+    hists: Option<(Hist, Hist)>,
+    ft: Stat,
     cpu: Stat,
     gpu: Stat,
     ram: Stat,
-    vram_peak: Option<f64>,
+    vram: Stat,
+    hw: [Stat; NHW],
     vram_total: Option<f64>,
+    source: Option<&'static str>,
     n: i64,
 }
 
 impl Accum {
+    fn new(with_hist: bool) -> Accum {
+        Accum {
+            fps: Stat::default(),
+            fps_n: 0,
+            hists: with_hist.then(|| (Hist::new(FPS_MAX, 0.1), Hist::new(1000.0, 0.05))),
+            ft: Stat::default(),
+            cpu: Stat::default(),
+            gpu: Stat::default(),
+            ram: Stat::default(),
+            vram: Stat::default(),
+            hw: [Stat::default(); NHW],
+            vram_total: None,
+            source: None,
+            n: 0,
+        }
+    }
+
     fn add(&mut self, s: &Sample) {
         self.n += 1;
         if let Some(f) = s.fps {
             self.fps.add(f, 1.0);
             self.fps_n += 1;
+        }
+        if let Some((fh, th)) = self.hists.as_mut() {
             if s.frame_fps.is_empty() {
-                self.hist.add(f, 1);
+                if let Some(f) = s.fps {
+                    fh.add(f, 1);
+                }
+            }
+            for f in &s.frame_fps {
+                fh.add(*f, 1);
+            }
+            if s.frame_ft.is_empty() {
+                if let Some(t) = s.frametime_ms {
+                    th.add(t, 1);
+                }
+            }
+            for t in &s.frame_ft {
+                th.add(*t, 1);
             }
         }
-        for f in &s.frame_fps {
-            self.hist.add(*f, 1);
-        }
-        if let Some(v) = s.cpu_pct {
-            self.cpu.add(v, 1.0);
-        }
-        if let Some(v) = s.gpu_pct {
-            self.gpu.add(v, 1.0);
-        }
-        if let Some(v) = s.ram_mb {
-            self.ram.add(v, 1.0);
-        }
-        if let Some(v) = s.vram_mb {
-            self.vram_peak = Some(self.vram_peak.map_or(v, |p: f64| p.max(v)));
+        self.ft.opt(s.frametime_ms, 1.0);
+        self.cpu.opt(s.cpu_pct, 1.0);
+        self.gpu.opt(s.gpu_pct, 1.0);
+        self.ram.opt(s.ram_mb, 1.0);
+        self.vram.opt(s.vram_mb, 1.0);
+        for i in 0..NHW {
+            self.hw[i].opt(s.hw[i], 1.0);
         }
         if s.vram_total_mb.is_some() {
             self.vram_total = s.vram_total_mb;
         }
+        if s.fps_source.is_some() {
+            self.source = s.fps_source;
+        }
     }
 
-    fn add_weighted(&mut self, b: &Bucket, w: f64) {
+    fn add_bucket(&mut self, b: &Bucket, w: f64) {
         self.n += w.round() as i64;
         if let Some(f) = b.fps {
             self.fps.add(f, w);
             self.fps_n += w.round() as i64;
-            self.hist.add(f, w.round().max(1.0) as u32);
         }
-        if let Some(v) = b.cpu_pct {
-            self.cpu.add(v, w);
+        if let Some((fh, th)) = self.hists.as_mut() {
+            let c = w.round().max(1.0) as u32;
+            if let Some(f) = b.fps {
+                fh.add(f, c);
+            }
+            if let Some(t) = b.frametime_ms {
+                th.add(t, c);
+            }
         }
-        if let Some(v) = b.gpu_pct {
-            self.gpu.add(v, w);
-        }
-        if let Some(v) = b.ram_mb {
-            self.ram.add(v, w);
-        }
-        if let Some(v) = b.vram_mb {
-            self.vram_peak = Some(self.vram_peak.map_or(v, |p: f64| p.max(v)));
+        self.ft.opt(b.frametime_ms, w);
+        self.cpu.opt(b.cpu_pct, w);
+        self.gpu.opt(b.gpu_pct, w);
+        self.ram.opt(b.ram_mb, w);
+        self.vram.opt(b.vram_mb, w);
+        for i in 0..NHW {
+            self.hw[i].opt(b.hw[i], w);
         }
     }
 
     fn summary(&self) -> PerfSummary {
-        let r1 = |v: Option<f64>| v.map(|x| (x * 10.0).round() / 10.0);
-        PerfSummary {
+        let (fh, th) = match &self.hists {
+            Some((f, t)) => (Some(f), Some(t)),
+            None => (None, None),
+        };
+        let mut s = PerfSummary {
             avg_fps: r1(self.fps.avg()),
             min_fps: r1(self.fps.min),
             max_fps: r1(self.fps.max),
-            p1_low_fps: self.hist.p1(),
+            p1_low_fps: r1(fh.and_then(|h| h.q(0.01))),
+            p01_low_fps: r1(fh.and_then(|h| h.q(0.001))),
+            median_fps: r1(fh.and_then(|h| h.q(0.5))),
+            high_fps: r1(fh.and_then(|h| h.q(0.99))),
+            frametime_avg_ms: self.ft.avg().map(|v| (v * 100.0).round() / 100.0),
+            frametime_p99_ms: th.and_then(|h| h.q(0.99)),
             fps_sample_count: self.fps_n,
             avg_cpu_pct: r1(self.cpu.avg()),
             peak_cpu_pct: r1(self.cpu.max),
@@ -377,23 +581,36 @@ impl Accum {
             peak_gpu_pct: r1(self.gpu.max),
             avg_ram_mb: r1(self.ram.avg()),
             peak_ram_mb: r1(self.ram.max),
-            peak_vram_mb: r1(self.vram_peak),
+            avg_vram_mb: r1(self.vram.avg()),
+            peak_vram_mb: r1(self.vram.max),
             vram_total_mb: self.vram_total,
             sample_count: self.n,
+            fps_source: self.source.map(str::to_string),
+            ..Default::default()
+        };
+        for i in 0..NHW {
+            s.hw_avg[i] = r1(self.hw[i].avg());
+            s.hw_peak[i] = r1(self.hw[i].max);
         }
+        s
     }
 
     fn bucket(&self, offset_sec: i64, bucket_secs: i64) -> Bucket {
-        let r1 = |v: Option<f64>| v.map(|x| (x * 10.0).round() / 10.0);
-        Bucket {
+        let mut b = Bucket {
             offset_sec,
             bucket_secs,
             fps: r1(self.fps.avg()),
+            frametime_ms: self.ft.avg().map(|v| (v * 100.0).round() / 100.0),
             cpu_pct: r1(self.cpu.avg()),
             gpu_pct: r1(self.gpu.avg()),
             ram_mb: r1(self.ram.avg()),
-            vram_mb: r1(self.vram_peak),
+            vram_mb: r1(self.vram.max),
+            hw: [None; NHW],
+        };
+        for i in 0..NHW {
+            b.hw[i] = r1(self.hw[i].avg());
         }
+        b
     }
 }
 
@@ -409,30 +626,51 @@ pub struct Track {
 }
 
 impl Track {
-    /// Start (or continue, after a server hop) a session's telemetry.
+    /// Start (or continue, after a relaunch / server hop) a session's telemetry.
     pub fn open(db: &Db, sid: String, started_at: i64, sample_secs: i64) -> Track {
-        let mut total = Accum::default();
+        let mut total = Accum::new(true);
         if let Ok(Some(s)) = load_summary(db, &sid) {
             let n = s.sample_count as f64;
             total.n = s.sample_count;
             total.fps = Stat::seed(s.avg_fps, s.min_fps, s.max_fps, s.fps_sample_count as f64);
             total.fps_n = s.fps_sample_count;
+            total.ft = Stat::seed(s.frametime_avg_ms, None, None, s.fps_sample_count as f64);
             total.cpu = Stat::seed(s.avg_cpu_pct, None, s.peak_cpu_pct, n);
             total.gpu = Stat::seed(s.avg_gpu_pct, None, s.peak_gpu_pct, n);
             total.ram = Stat::seed(s.avg_ram_mb, None, s.peak_ram_mb, n);
-            total.vram_peak = s.peak_vram_mb;
+            total.vram = Stat::seed(s.avg_vram_mb.or(s.peak_vram_mb), None, s.peak_vram_mb, n);
+            for i in 0..NHW {
+                total.hw[i] = Stat::seed(s.hw_avg[i], None, s.hw_peak[i], n);
+            }
             total.vram_total = s.vram_total_mb;
-            // Rebuild the FPS distribution from the stored buckets.
-            if let Ok(rows) = timeline(db, &sid) {
+            // Rebuild the distributions from the stored buckets.
+            if let (Ok(rows), Some((fh, th))) = (timeline(db, &sid), total.hists.as_mut()) {
                 let per = sample_secs.max(1) as f64;
                 for b in rows {
+                    let c = (b.bucket_secs as f64 / per).round().max(1.0) as u32;
                     if let Some(f) = b.fps {
-                        total.hist.add(f, (b.bucket_secs as f64 / per).round().max(1.0) as u32);
+                        fh.add(f, c);
+                    }
+                    if let Some(t) = b.frametime_ms {
+                        th.add(t, c);
                     }
                 }
             }
+            // A reopened session gets new frames: its exact statistics are recomputed
+            // when the new log is ingested, and its old logs stay until then.
+            if s.mango_ingested {
+                let _ = db.conn.execute("UPDATE session_perf SET mango_ingested = 0 WHERE session_id = ?1", [&sid]);
+            }
         }
-        Track { sid, started_at, total, cur: Accum::default(), cur_offset: None, pending: Vec::new(), dirty: false }
+        Track {
+            sid,
+            started_at,
+            total,
+            cur: Accum::new(false),
+            cur_offset: None,
+            pending: Vec::new(),
+            dirty: false,
+        }
     }
 
     fn bucket_len(&self, offset: i64) -> i64 {
@@ -465,7 +703,7 @@ impl Track {
             let len = self.bucket_len(offset);
             self.pending.push(self.cur.bucket(offset, len));
         }
-        self.cur = Accum::default();
+        self.cur = Accum::new(false);
     }
 
     /// Write finished buckets and the running summary.
@@ -495,25 +733,36 @@ impl Track {
 // ---------------------------------------------------------------- sampling
 
 /// What one sample measured for one session.
-#[derive(Debug, Clone, Default, Serialize)]
+#[derive(Debug, Clone, Default)]
 pub struct Sample {
     pub fps: Option<f64>,
-    #[serde(skip)]
+    /// Individual MangoHud rows' FPS / frame times (for percentiles).
     pub frame_fps: Vec<f64>,
+    pub frame_ft: Vec<f64>,
+    pub frametime_ms: Option<f64>,
     pub fps_source: Option<&'static str>,
+    /// A MangoHud log is being written but every row was a loading stall.
+    pub loading: bool,
     pub cpu_pct: Option<f64>,
     pub sys_cpu_pct: Option<f64>,
     pub gpu_pct: Option<f64>,
     pub ram_mb: Option<f64>,
     pub vram_mb: Option<f64>,
     pub vram_total_mb: Option<f64>,
+    /// `HW_METRICS`: cpu_mhz, cpu_temp, cpu_w, gpu_mhz, gpu_mem_mhz, gpu_temp, gpu_w, sys_ram_pct.
+    pub hw: [Option<f64>; NHW],
+    /// Where the hardware values came from: "mangohud" or "system".
+    pub hw_source: Option<&'static str>,
 }
 
-/// A group of sessions that share processes (e.g. the Sober app session
-/// and the Roblox experience inside it).
+/// The processes of one game (or of Sober plus the Roblox experience in it).
 pub struct Group<'a> {
     pub pids: &'a [u32],
-    /// Lowercased names that identify this game's MangoHud log file.
+    /// Anti-cheat / bootstrap stubs: never sampled.
+    pub exclude: &'a HashSet<u32>,
+    /// Lowercased executable stems: MangoHud names its logs `<ExeBaseName>_*.csv`.
+    pub stems: Vec<String>,
+    /// Lowercased display names (for the external fps file and loose log names).
     pub names: Vec<String>,
     /// Sober frame-time lines apply to this group.
     pub roblox: bool,
@@ -536,10 +785,15 @@ pub struct Sampler {
     last_proc_at: Option<Instant>,
     mango: MangoTail,
     sober_fps: Option<(f64, Instant)>,
+    hw: crate::hw::Hw,
+    filter: Filter,
+    mem_total: Option<f64>,
+    /// The last MangoHud system line seen per group index (driver / kernel).
+    pub last_sys: HashMap<usize, SysInfo>,
 }
 
 impl Sampler {
-    pub fn new(gpu_index: u32, mango_dirs: Vec<PathBuf>) -> Sampler {
+    pub fn new(gpu_index: u32, mango_dirs: Vec<PathBuf>, filter: Filter) -> Sampler {
         let clk = unsafe { libc::sysconf(libc::_SC_CLK_TCK) };
         let ncpu = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1);
         Sampler {
@@ -553,16 +807,21 @@ impl Sampler {
             last_proc_at: None,
             mango: MangoTail::new(mango_dirs),
             sober_fps: None,
+            hw: crate::hw::Hw::new(),
+            filter,
+            mem_total: crate::hw::mem_total_mb(),
+            last_sys: HashMap::new(),
         }
     }
 
-    pub fn set_config(&mut self, gpu_index: u32, mango_dirs: Vec<PathBuf>) {
+    pub fn set_config(&mut self, gpu_index: u32, mango_dirs: Vec<PathBuf>, filter: Filter) {
         if gpu_index != self.gpu_index {
             self.gpu_index = gpu_index;
             self.gpu = None;
             self.gpu_tried = None;
         }
         self.mango.set_dirs(mango_dirs);
+        self.filter = filter;
     }
 
     pub fn note_sober_fps(&mut self, fps: f64) {
@@ -574,6 +833,17 @@ impl Sampler {
     pub fn gpu_name(&self) -> Option<String> {
         let g = self.gpu.as_ref()?;
         g.nvml.device_by_index(g.index).ok()?.name().ok()
+    }
+
+    /// GPU name, driver and kernel of this machine right now.
+    pub fn env(&mut self) -> Env {
+        self.gpu();
+        Env {
+            gpu_name: self.gpu_name(),
+            gpu_driver: crate::hw::Hw::driver_version(self.gpu.as_ref().map(|g| &g.nvml)),
+            kernel: crate::hw::kernel(),
+            runtime: None,
+        }
     }
 
     fn gpu(&mut self) -> Option<&Gpu> {
@@ -589,20 +859,16 @@ impl Sampler {
                         }
                     }
                 }
-                Err(e) => eprintln!("pb-track: no NVML ({e}); GPU/VRAM telemetry disabled"),
+                Err(e) => eprintln!("pb-track: no NVML ({e}); GPU values come from MangoHud or amdgpu sysfs"),
             }
         }
         self.gpu.as_ref()
     }
 
-    /// GPU busy %, VRAM used MB, VRAM total MB.
-    fn gpu_sample(&mut self) -> (Option<f64>, Option<f64>, Option<f64>) {
-        let Some(g) = self.gpu() else { return (None, None, None) };
-        let Ok(dev) = g.nvml.device_by_index(g.index) else { return (None, None, None) };
-        let util = dev.utilization_rates().ok().map(|u| u.gpu as f64);
-        let mem = dev.memory_info().ok();
-        let mb = |b: u64| (b as f64 / (1024.0 * 1024.0)).round();
-        (util, mem.as_ref().map(|m| mb(m.used)), mem.as_ref().map(|m| mb(m.total)))
+    fn system_hw(&mut self) -> crate::hw::HwSample {
+        self.gpu();
+        let dev = self.gpu.as_ref().and_then(|g| g.nvml.device_by_index(g.index).ok());
+        self.hw.poll(dev.as_ref())
     }
 
     fn sys_cpu(&mut self) -> Option<f64> {
@@ -617,7 +883,6 @@ impl Sampler {
     /// Take one sample for every group. Returns one `Sample` per group.
     pub fn sample(&mut self, groups: &[Group]) -> Vec<Sample> {
         let sys = self.sys_cpu();
-        let (gpu, vram, vram_total) = self.gpu_sample();
 
         // Process trees: one /proc pass for parent links and CPU ticks.
         let procs = read_procs();
@@ -628,15 +893,39 @@ impl Sampler {
             children.entry(p.ppid).or_default().push(*pid);
         }
 
-        // FPS sources.
-        let mango = self.mango.poll();
+        // MangoHud logs: each goes to the game whose executable names it.
+        let readings = self.mango.poll();
+        let mut by_group: HashMap<usize, &mango::LiveReading> = HashMap::new();
+        let newest = groups.iter().enumerate().max_by_key(|(_, g)| g.started_at).map(|(i, _)| i);
+        for r in &readings {
+            let named = groups
+                .iter()
+                .position(|g| g.stems.iter().any(|s| mango::stem_matches(&r.file_stem, s)))
+                .or_else(|| groups.iter().position(|g| g.names.iter().any(|n| n.len() > 2 && r.file_stem.contains(n.as_str()))));
+            let gi = match named {
+                Some(i) => Some(i),
+                // An unnamed log ("glxgears_…", a wrapper's name) goes to the only / newest game.
+                None if groups.len() == 1 => newest,
+                None => None,
+            };
+            if let Some(gi) = gi {
+                let better = by_group.get(&gi).is_none_or(|o| r.rows.len() > o.rows.len());
+                if better {
+                    by_group.insert(gi, r);
+                }
+            }
+        }
         let ext = read_external_fps();
         let sober = self.sober_fps.filter(|(_, t)| t.elapsed() < FPS_FRESH).map(|(f, _)| f);
-        let newest_group = groups.iter().enumerate().max_by_key(|(_, g)| g.started_at).map(|(i, _)| i);
+        let need_sys = (0..groups.len()).any(|i| !by_group.contains_key(&i));
+        let syshw = if need_sys { Some(self.system_hw()) } else { None };
+        let vram_total = syshw.as_ref().and_then(|h| h.vram_total_mb).or_else(|| {
+            self.gpu.as_ref().and_then(|g| g.nvml.device_by_index(g.index).ok()?.memory_info().ok()).map(|m| (m.total as f64 / 1048576.0).round())
+        });
 
         let mut out = Vec::with_capacity(groups.len());
         for (gi, g) in groups.iter().enumerate() {
-            let tree = descendants(g.pids, &children);
+            let tree = descendants(g.pids, &children, g.exclude);
             let mut ticks = 0u64;
             let mut prev_ticks = 0u64;
             let mut have_prev = false;
@@ -648,7 +937,6 @@ impl Sampler {
                         prev_ticks += old.min(p.ticks);
                         have_prev = true;
                     } else {
-                        // New process: count from zero only if it appeared since the last sample.
                         prev_ticks += p.ticks;
                     }
                     rss_kb += read_vmrss_kb(*pid).unwrap_or(0);
@@ -661,38 +949,39 @@ impl Sampler {
                 }
                 _ => None,
             };
-
-            // FPS: a MangoHud log named after this game, else the only/newest game.
             let mut s = Sample {
-                cpu_pct: cpu.map(|v| (v * 10.0).round() / 10.0),
-                sys_cpu_pct: sys.map(|v| (v * 10.0).round() / 10.0),
-                gpu_pct: gpu,
+                cpu_pct: r1(cpu),
+                sys_cpu_pct: r1(sys),
                 ram_mb: (!tree.is_empty() && rss_kb > 0).then(|| (rss_kb as f64 / 1024.0).round()),
-                vram_mb: vram,
                 vram_total_mb: vram_total,
                 ..Default::default()
             };
-            let mango_hit = mango.as_ref().filter(|m| {
-                let named = g.names.iter().any(|n| !n.is_empty() && m.file_stem.contains(n.as_str()));
-                let anyone_named = groups.iter().any(|o| o.names.iter().any(|n| !n.is_empty() && m.file_stem.contains(n.as_str())));
-                named || (!anyone_named && Some(gi) == newest_group)
-            });
-            if let Some(m) = mango_hit {
-                s.fps = Some(m.fps);
-                s.frame_fps = m.frames.clone();
-                s.fps_source = Some("mangohud");
-            } else if let Some((f, game)) = ext.as_ref().filter(|(_, game)| match game {
-                Some(name) => g.names.iter().any(|n| !n.is_empty() && name.contains(n.as_str())),
-                None => Some(gi) == newest_group,
-            }) {
-                let _ = game;
-                s.fps = Some(*f);
-                s.fps_source = Some("external");
-            } else if g.roblox {
-                if let Some(f) = sober {
-                    s.fps = Some(f);
-                    s.fps_source = Some("sober");
+            if let Some(r) = by_group.get(&gi) {
+                self.apply_mango(&mut s, r);
+                if let Some(si) = &r.sys {
+                    self.last_sys.insert(gi, si.clone());
                 }
+            } else {
+                if let Some(h) = &syshw {
+                    s.gpu_pct = h.gpu_pct;
+                    s.vram_mb = h.vram_mb;
+                    s.hw = [h.cpu_mhz, h.cpu_temp, h.cpu_w, h.gpu_mhz, h.gpu_mem_mhz, h.gpu_temp, h.gpu_w, h.sys_ram_pct];
+                    s.hw_source = Some("system");
+                }
+                let ext_hit = ext.as_ref().filter(|(_, game)| match game {
+                    Some(name) => g.names.iter().chain(&g.stems).any(|n| !n.is_empty() && name.contains(n.as_str())),
+                    None => Some(gi) == newest,
+                });
+                if let Some((f, _)) = ext_hit {
+                    s.fps = Some(*f);
+                    s.fps_source = Some("external");
+                } else if g.roblox {
+                    if let Some(f) = sober {
+                        s.fps = Some(f);
+                        s.fps_source = Some("sober");
+                    }
+                }
+                s.frametime_ms = s.fps.map(|f| (100_000.0 / f).round() / 100.0);
             }
             out.push(s);
         }
@@ -700,6 +989,51 @@ impl Sampler {
         self.last_proc = procs.into_iter().map(|(pid, p)| (pid, p.ticks)).collect();
         self.last_proc_at = Some(now);
         out
+    }
+
+    /// FPS, frame time and hardware from the rows MangoHud logged since the last sample.
+    fn apply_mango(&self, s: &mut Sample, r: &mango::LiveReading) {
+        let f = self.filter;
+        // Inside the leading trim window the game is usually still loading.
+        let in_trim = f.enabled && r.log_age_secs < f.trim_secs;
+        let kept: Vec<&mango::Row> = r.rows.iter().filter(|x| !in_trim && !f.stall(x)).collect();
+        s.fps_source = Some("mangohud");
+        s.hw_source = Some("mangohud");
+        if kept.is_empty() {
+            s.loading = true;
+        } else {
+            s.frame_fps = kept.iter().filter_map(|x| x.fps).collect();
+            s.frame_ft = kept.iter().filter_map(|x| x.ft_ms).collect();
+            if !s.frame_fps.is_empty() {
+                s.fps = Some(s.frame_fps.iter().sum::<f64>() / s.frame_fps.len() as f64);
+            }
+            if !s.frame_ft.is_empty() {
+                s.frametime_ms = Some((s.frame_ft.iter().sum::<f64>() / s.frame_ft.len() as f64 * 100.0).round() / 100.0);
+            }
+        }
+        let avg = |g: &dyn Fn(&mango::Row) -> Option<f64>| {
+            let v: Vec<f64> = r.rows.iter().filter_map(g).collect();
+            (!v.is_empty()).then(|| ((v.iter().sum::<f64>() / v.len() as f64) * 10.0).round() / 10.0)
+        };
+        s.gpu_pct = avg(&|x| x.gpu_pct);
+        s.vram_mb = avg(&|x| x.vram_mb).map(f64::round);
+        if let Some(rss) = avg(&|x| x.rss_mb) {
+            s.ram_mb = Some(rss.round());
+        }
+        if let Some(c) = avg(&|x| x.cpu_pct) {
+            s.sys_cpu_pct = Some(c);
+        }
+        let sys_ram = avg(&|x| x.ram_used_mb).zip(self.mem_total).map(|(u, t)| (u / t * 1000.0).round() / 10.0);
+        s.hw = [
+            avg(&|x| x.cpu_mhz),
+            avg(&|x| x.cpu_temp),
+            avg(&|x| x.cpu_w),
+            avg(&|x| x.gpu_mhz),
+            avg(&|x| x.gpu_mem_mhz),
+            avg(&|x| x.gpu_temp),
+            avg(&|x| x.gpu_w),
+            sys_ram,
+        ];
     }
 }
 
@@ -758,11 +1092,12 @@ pub fn parse_vmrss_kb(status: &str) -> Option<u64> {
     line.split_whitespace().nth(1)?.parse().ok()
 }
 
-fn descendants(roots: &[u32], children: &HashMap<u32, Vec<u32>>) -> Vec<u32> {
+/// The processes under `roots`, leaving out stubs and everything below them.
+fn descendants(roots: &[u32], children: &HashMap<u32, Vec<u32>>, exclude: &HashSet<u32>) -> Vec<u32> {
     let mut seen: HashSet<u32> = HashSet::new();
     let mut stack: Vec<u32> = roots.to_vec();
     while let Some(p) = stack.pop() {
-        if p == 0 || !seen.insert(p) {
+        if p == 0 || exclude.contains(&p) || !seen.insert(p) {
             continue;
         }
         if let Some(c) = children.get(&p) {
@@ -824,203 +1159,16 @@ pub fn parse_sober_fps(line: &str) -> Option<f64> {
     None
 }
 
-// ---------------------------------------------------------------- MangoHud
-
-pub struct MangoReading {
-    pub fps: f64,
-    pub frames: Vec<f64>,
-    pub file_stem: String,
-}
-
-struct MangoFile {
-    path: PathBuf,
-    offset: u64,
-    fps_col: Option<usize>,
-    ft_col: Option<usize>,
-    header_done: bool,
-    partial: String,
-}
-
-pub struct MangoTail {
-    dirs: Vec<PathBuf>,
-    file: Option<MangoFile>,
-    last_scan: Option<Instant>,
-}
-
-impl MangoTail {
-    pub fn new(dirs: Vec<PathBuf>) -> MangoTail {
-        MangoTail { dirs, file: None, last_scan: None }
-    }
-
-    fn set_dirs(&mut self, dirs: Vec<PathBuf>) {
-        if dirs != self.dirs {
-            self.dirs = dirs;
-            self.file = None;
-            self.last_scan = None;
-        }
-    }
-
-    /// Newest *.csv being written right now, if any.
-    fn newest_active(&self) -> Option<PathBuf> {
-        let mut best: Option<(SystemTime, PathBuf)> = None;
-        for d in &self.dirs {
-            let Ok(rd) = std::fs::read_dir(d) else { continue };
-            for e in rd.flatten() {
-                let p = e.path();
-                if p.extension().and_then(|x| x.to_str()) != Some("csv") {
-                    continue;
-                }
-                let Ok(m) = e.metadata().and_then(|m| m.modified()) else { continue };
-                if m.elapsed().map(|a| a > FPS_FRESH).unwrap_or(true) {
-                    continue;
-                }
-                if best.as_ref().is_none_or(|(t, _)| m > *t) {
-                    best = Some((m, p));
-                }
-            }
-        }
-        best.map(|b| b.1)
-    }
-
-    pub fn poll(&mut self) -> Option<MangoReading> {
-        if self.dirs.is_empty() {
-            return None;
-        }
-        let rescan = self.last_scan.is_none_or(|t| t.elapsed() > Duration::from_secs(10)) || self.file.is_none();
-        if rescan {
-            self.last_scan = Some(Instant::now());
-            match self.newest_active() {
-                Some(p) if self.file.as_ref().is_none_or(|f| f.path != p) => {
-                    let size = std::fs::metadata(&p).map(|m| m.len()).unwrap_or(0);
-                    let mut f = MangoFile {
-                        path: p,
-                        offset: 0,
-                        fps_col: None,
-                        ft_col: None,
-                        header_done: false,
-                        partial: String::new(),
-                    };
-                    // Find the column header, then start at the end: old frames don't count.
-                    read_mango_header(&mut f);
-                    f.offset = size;
-                    self.file = Some(f);
-                }
-                Some(_) => {}
-                None => self.file = None,
-            }
-        }
-        let f = self.file.as_mut()?;
-        let fresh = std::fs::metadata(&f.path)
-            .and_then(|m| m.modified())
-            .ok()
-            .and_then(|m| m.elapsed().ok())
-            .is_some_and(|a| a <= FPS_FRESH);
-        let frames = read_mango_rows(f);
-        if !fresh || frames.is_empty() {
-            return None;
-        }
-        let fps = frames.iter().sum::<f64>() / frames.len() as f64;
-        let stem = f.path.file_stem().and_then(|s| s.to_str()).unwrap_or("").to_lowercase();
-        Some(MangoReading { fps, frames, file_stem: stem })
-    }
-}
-
-/// Column indexes of "fps" / "frametime" from a MangoHud CSV header line.
-pub fn mango_columns(line: &str) -> Option<(Option<usize>, Option<usize>)> {
-    let cols: Vec<String> = line.split(',').map(|c| c.trim().to_ascii_lowercase()).collect();
-    let fps = cols.iter().position(|c| c == "fps");
-    let ft = cols.iter().position(|c| c == "frametime" || c == "frametime_ms");
-    (fps.is_some() || ft.is_some()).then_some((fps, ft))
-}
-
-/// FPS of one MangoHud data row.
-pub fn mango_row_fps(line: &str, fps_col: Option<usize>, ft_col: Option<usize>) -> Option<f64> {
-    let cols: Vec<&str> = line.split(',').collect();
-    let from_fps = fps_col.and_then(|i| cols.get(i)?.trim().parse::<f64>().ok()).filter(|f| *f > 0.0);
-    let from_ft = || {
-        ft_col
-            .and_then(|i| cols.get(i)?.trim().parse::<f64>().ok())
-            .filter(|ms| *ms > 0.0)
-            .map(|ms| 1000.0 / ms)
-    };
-    from_fps.or_else(from_ft).filter(|f| f.is_finite() && *f < FPS_MAX)
-}
-
-fn read_mango_header(f: &mut MangoFile) {
-    let Ok(file) = std::fs::File::open(&f.path) else { return };
-    for line in std::io::BufReader::new(file).lines().take(64).map_while(|l| l.ok()) {
-        if let Some((a, b)) = mango_columns(&line) {
-            f.fps_col = a;
-            f.ft_col = b;
-            f.header_done = true;
-            return;
-        }
-    }
-}
-
-fn read_mango_rows(f: &mut MangoFile) -> Vec<f64> {
-    let Ok(mut file) = std::fs::File::open(&f.path) else { return Vec::new() };
-    let len = file.metadata().map(|m| m.len()).unwrap_or(0);
-    if len < f.offset {
-        f.offset = 0; // truncated / rewritten
-        f.partial.clear();
-    }
-    if file.seek(SeekFrom::Start(f.offset)).is_err() {
-        return Vec::new();
-    }
-    // Never read more than 4 MB per sample.
-    let mut buf = Vec::new();
-    let n = file.take(4 << 20).read_to_end(&mut buf).unwrap_or(0);
-    f.offset += n as u64;
-    let mut text = std::mem::take(&mut f.partial);
-    text.push_str(&String::from_utf8_lossy(&buf));
-    let mut out = Vec::new();
-    let complete = text.ends_with('\n');
-    let mut lines: Vec<&str> = text.lines().collect();
-    if !complete {
-        f.partial = lines.pop().unwrap_or("").to_string();
-    }
-    for line in lines {
-        if !f.header_done {
-            if let Some((a, b)) = mango_columns(line) {
-                f.fps_col = a;
-                f.ft_col = b;
-                f.header_done = true;
-            }
-            continue;
-        }
-        if let Some((a, b)) = mango_columns(line) {
-            // A new header (MangoHud restarted logging into the same file).
-            f.fps_col = a;
-            f.ft_col = b;
-            continue;
-        }
-        if let Some(v) = mango_row_fps(line, f.fps_col, f.ft_col) {
-            out.push(v);
-        }
-    }
-    out
-}
-
-/// Directories to look for MangoHud CSV logs in.
-pub fn mango_dirs(configured: &str) -> Vec<PathBuf> {
-    if !configured.trim().is_empty() {
-        return configured
-            .split(':')
-            .filter(|s| !s.trim().is_empty())
-            .map(|s| crate::util::expand_tilde(s.trim()))
-            .collect();
-    }
-    let h = crate::util::home_dir();
-    vec![h.join("mangohud_logs"), h.join(".local/share/MangoHud"), h.join("Documents/MangoHud")]
-}
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
     fn sample(fps: Option<f64>, cpu: f64) -> Sample {
-        Sample { fps, cpu_pct: Some(cpu), gpu_pct: Some(50.0), ram_mb: Some(1000.0), vram_mb: Some(4000.0), vram_total_mb: Some(8188.0), ..Default::default() }
+        let mut s = Sample { fps, cpu_pct: Some(cpu), gpu_pct: Some(50.0), ram_mb: Some(1000.0), vram_mb: Some(4000.0), vram_total_mb: Some(8188.0), ..Default::default() };
+        s.frametime_ms = fps.map(|f| 1000.0 / f);
+        s.hw[5] = Some(65.0); // gpu_temp
+        s
     }
 
     #[test]
@@ -1030,18 +1178,12 @@ mod tests {
         let pid = "1234 (Game (x) name) S 77 1 1 0 -1 4194560 100 0 0 0 250 50 0 0 20 0 4 0 100 0 0";
         assert_eq!(parse_pid_stat(pid), Some((77, 300)));
         assert_eq!(parse_vmrss_kb("Name:\tx\nVmRSS:\t  204800 kB\n"), Some(204800));
-    }
-
-    #[test]
-    fn mango_csv() {
-        let (fps, ft) = mango_columns("fps,frametime,cpu_load,gpu_load").unwrap();
-        assert_eq!((fps, ft), (Some(0), Some(1)));
-        assert_eq!(mango_row_fps("143.2,6.98,20,90", fps, ft), Some(143.2));
-        // Only frame time present: derive it.
-        let (fps, ft) = mango_columns("frametime,cpu_load").unwrap();
-        let v = mango_row_fps("10,20", fps, ft).unwrap();
-        assert!((v - 100.0).abs() < 1e-9);
-        assert!(mango_columns("os,cpu,gpu,ram,kernel").is_none());
+        // Stubs and their children are not part of a game's tree.
+        let mut ch: HashMap<u32, Vec<u32>> = HashMap::new();
+        ch.insert(10, vec![11, 12]);
+        ch.insert(12, vec![13]);
+        let ex: HashSet<u32> = [12].into_iter().collect();
+        assert_eq!(descendants(&[10], &ch, &ex), vec![10, 11]);
     }
 
     #[test]
@@ -1058,7 +1200,6 @@ mod tests {
     fn buckets_summary_and_reopen() {
         let db = crate::db::test_db();
         let mut t = Track::open(&db, "a1".into(), 1000, 2);
-        // 0..10 s: two 5-second buckets.
         for (i, at) in [1000, 1002, 1004, 1006, 1008].iter().enumerate() {
             t.add(*at, &sample(Some(100.0 + i as f64 * 10.0), 10.0));
         }
@@ -1067,26 +1208,44 @@ mod tests {
         let rows = timeline(&db, "a1").unwrap();
         assert_eq!(rows.iter().map(|r| r.offset_sec).collect::<Vec<_>>(), vec![0, 5]);
         assert_eq!(rows[0].bucket_secs, 5);
-        assert_eq!(rows[0].fps, Some(110.0)); // 100,110,120
+        assert_eq!(rows[0].fps, Some(110.0));
+        assert_eq!(rows[0].hw[5], Some(65.0));
         let s = load_summary(&db, "a1").unwrap().unwrap();
         assert_eq!(s.fps_sample_count, 5);
         assert_eq!(s.avg_fps, Some(120.0));
         assert_eq!((s.min_fps, s.max_fps), (Some(100.0), Some(140.0)));
         assert_eq!(s.p1_low_fps, Some(100.0));
+        assert_eq!(s.median_fps, Some(120.0));
+        assert_eq!(s.high_fps, Some(140.0));
         assert_eq!(s.sample_count, 6);
         assert_eq!(s.peak_cpu_pct, Some(30.0));
         assert_eq!(s.vram_total_mb, Some(8188.0));
+        assert_eq!(s.hw_peak[5], Some(65.0));
+        let j = serde_json::to_value(&s).unwrap();
+        assert_eq!(j["avg_gpu_temp"], 65.0);
 
-        // Long sessions use 30-second buckets.
         let mut t2 = Track::open(&db, "a1".into(), 1000, 2);
         t2.add(1000 + LONG_AFTER + 7, &sample(Some(60.0), 10.0));
         t2.flush(&db, true).unwrap();
         let last = timeline(&db, "a1").unwrap().pop().unwrap();
         assert_eq!((last.offset_sec, last.bucket_secs), (LONG_AFTER, 30));
-        // Reopen continued the running summary.
         let s = load_summary(&db, "a1").unwrap().unwrap();
         assert_eq!(s.fps_sample_count, 6);
         assert_eq!(s.min_fps, Some(60.0));
+    }
+
+    #[test]
+    fn ingested_stats_survive_live_flushes() {
+        let db = crate::db::test_db();
+        let mut t = Track::open(&db, "a7".into(), 0, 2);
+        t.add(0, &sample(Some(100.0), 5.0));
+        t.flush(&db, false).unwrap();
+        db.conn.execute("UPDATE session_perf SET p01_low_fps = 33, mango_ingested = 1 WHERE session_id = 'a7'", []).unwrap();
+        t.add(2, &sample(Some(100.0), 5.0));
+        t.flush(&db, true).unwrap();
+        let s = load_summary(&db, "a7").unwrap().unwrap();
+        assert_eq!(s.p01_low_fps, Some(33.0));
+        assert!(s.mango_ingested);
     }
 
     #[test]
