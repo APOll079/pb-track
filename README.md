@@ -148,7 +148,7 @@ The dashboard follows Pywal / Pywalfox. It reads `$XDG_CACHE_HOME/wal/colors.jso
 
 The API serves JSON on loopback. Requests that change data must send the `X-PB-Track: 1` header.
 
-- **Read:** `GET /api/live`, `/api/theme`, `/api/summary`, `/api/games`, `/api/games/:id`, `/api/games/:id/perf` (lifetime stats, groups by driver/runtime, and the baseline-vs-recent `delta`). `/api/sessions`, `/api/sessions/:id/telemetry`, `/api/insights`, `/api/settings`, `/api/settings/status`, `/api/settings/export`, `/api/export.json`, `/api/export.csv`, `/media/:file`. Game detail includes `servers`, and sessions, session telemetry and the JSON export include their server sessions.
+- **Read:** `GET /api/live`, `/api/theme`, `/api/summary`, `/api/games`, `/api/games/:id`, `/api/games/:id/perf` (lifetime stats, groups by driver/runtime, and the baseline-vs-recent `delta`), `/api/sessions`, `/api/sessions/:id/telemetry`, `/api/insights`, `/api/settings`, `/api/settings/status`, `/api/settings/export`, `/api/export.json`, `/api/export.csv`, `/media/:file`. Game detail includes `servers`, and sessions, session telemetry and the JSON export include their server sessions.
 - **Write:** `POST /api/live/fps`, `/api/games/alias`, `/api/games/ignore`, `/api/games/merge`, `/api/games/servers` (`{"id": …, "track": false}`), `/api/games/:id/media`, `/api/sessions/:id/split`, `DELETE /api/sessions/:id`
 - **Settings:** `PATCH` (or `POST`) `/api/settings` with a partial object, for example `{"polling": {"poll_interval_ms": 500}, "metrics": {"vram": false}}`. It is all-or-nothing: if any value is invalid, nothing is saved and the error says why. Also `POST /api/settings/reset`, `/api/settings/mangohud/apply`, `/api/settings/mangohud/ingest` and `/api/settings/stores/import`.
 
