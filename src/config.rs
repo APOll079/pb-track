@@ -86,6 +86,26 @@ retention_hours = 24
 log_interval_ms = 100
 invisible = true
 "#;
+const SERVERS_BLOCK: &str = r#"
+[servers]
+# Track which server / match you are on, next to the game's own session
+# (Minecraft from logs/latest.log, Source games from console.log with -condebug,
+# other games from their network connections).
+track_servers = true
+# Detect servers from a game's own connected sockets when it has no log to read.
+socket_detection = true
+# A connection must stay up this long before it counts as a server.
+min_secs = 20
+# Look up server names: reverse DNS, and Steam's A2S_INFO query sent to the
+# server you are already connected to.
+resolve_names = true
+# Games (keys or names, globs allowed) never tracked for servers, e.g.
+# ["steam:some single player game", "Foo.exe"].
+ignore = []
+# Remote ports that are never a game server for you (DNS/HTTP(S) are always skipped).
+ignore_ports = []
+"#;
+
 const UI_BLOCK: &str = r#"
 [ui]
 # Custom dashboard title (empty = "pb-track").
@@ -230,6 +250,24 @@ invisible = true
 title = ""
 # Fetch cover art and icons automatically in the background.
 auto_fetch_art = true
+
+[servers]
+# Track which server / match you are on, next to the game's own session
+# (Minecraft from logs/latest.log, Source games from console.log with -condebug,
+# other games from their network connections).
+track_servers = true
+# Detect servers from a game's own connected sockets when it has no log to read.
+socket_detection = true
+# A connection must stay up this long before it counts as a server.
+min_secs = 20
+# Look up server names: reverse DNS, and Steam's A2S_INFO query sent to the
+# server you are already connected to.
+resolve_names = true
+# Games (keys or names, globs allowed) never tracked for servers, e.g.
+# ["steam:some single player game", "Foo.exe"].
+ignore = []
+# Remote ports that are never a game server for you (DNS/HTTP(S) are always skipped).
+ignore_ports = []
 "#;
 
 /// Anti-cheat wrappers, bootstrappers and crash reporters that start or sit next
@@ -325,6 +363,7 @@ pub struct Config {
     pub metrics: MetricsConfig,
     pub mangohud: MangohudConfig,
     pub ui: UiConfig,
+    pub servers: ServersConfig,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -411,6 +450,23 @@ pub struct UiConfig {
 impl Default for UiConfig {
     fn default() -> Self {
         UiConfig { title: String::new(), auto_fetch_art: true }
+    }
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default)]
+pub struct ServersConfig {
+    pub track_servers: bool,
+    pub socket_detection: bool,
+    pub min_secs: i64,
+    pub resolve_names: bool,
+    pub ignore: Vec<String>,
+    pub ignore_ports: Vec<u16>,
+}
+
+impl Default for ServersConfig {
+    fn default() -> Self {
+        ServersConfig { track_servers: true, socket_detection: true, min_secs: 20, resolve_names: true, ignore: Vec::new(), ignore_ports: Vec::new() }
     }
 }
 
@@ -503,6 +559,7 @@ impl Default for Config {
             metrics: MetricsConfig::default(),
             mangohud: MangohudConfig::default(),
             ui: UiConfig::default(),
+            servers: ServersConfig::default(),
         }
     }
 }
@@ -550,6 +607,7 @@ impl Config {
         m.min_fps = m.min_fps.clamp(0.0, 1000.0);
         m.max_frametime_ms = m.max_frametime_ms.clamp(10.0, 10_000.0);
         m.log_interval_ms = m.log_interval_ms.clamp(10, 10_000);
+        cfg.servers.min_secs = cfg.servers.min_secs.clamp(5, 600);
         Ok(cfg)
     }
 
@@ -597,6 +655,11 @@ impl Config {
     pub fn is_builtin_ignored(&self, raw: &str) -> bool {
         self.use_builtin_ignores
             && BUILTIN_IGNORES.iter().any(|p| Self::matches(p, "", raw))
+    }
+
+    /// Server tracking is on for this game (not opted out in [servers] ignore).
+    pub fn servers_for(&self, key: &str, raw: &str) -> bool {
+        self.servers.track_servers && !self.servers.ignore.iter().any(|p| Self::matches(p, key, raw))
     }
 
     pub fn is_user_ignored(&self, key: &str, raw: &str) -> bool {
@@ -687,6 +750,7 @@ fn add_missing_sections(path: &Path) {
         ("[metrics]", METRICS_BLOCK),
         ("[mangohud]", MANGOHUD_BLOCK),
         ("[ui]", UI_BLOCK),
+        ("[servers]", SERVERS_BLOCK),
     ] {
         if !has(name) {
             extra.push_str(block);
@@ -735,6 +799,29 @@ fn ensure_array<'a>(doc: &'a mut toml_edit::DocumentMut, name: &str) -> &'a mut 
         doc[name] = toml_edit::value(toml_edit::Array::new());
     }
     doc[name].as_array_mut().expect("array")
+}
+
+/// Turn server tracking on or off for one game (`[servers] ignore`, by game key).
+pub fn set_server_tracking(key: &str, track: bool) -> Result<bool> {
+    edit_doc(|doc| {
+        let t = ensure_table(doc, "servers");
+        if t.get("ignore").and_then(|v| v.as_array()).is_none() {
+            t.insert("ignore", toml_edit::value(toml_edit::Array::new()));
+        }
+        let arr = t["ignore"].as_array_mut().expect("array");
+        let pos = arr.iter().position(|v| v.as_str().is_some_and(|s| s.eq_ignore_ascii_case(key)));
+        match (track, pos) {
+            (true, Some(i)) => {
+                arr.remove(i);
+                true
+            }
+            (false, None) => {
+                arr.push(key);
+                true
+            }
+            _ => false,
+        }
+    })
 }
 
 pub fn set_alias(raw: &str, name: &str) -> Result<bool> {

@@ -10,6 +10,7 @@ mod media;
 mod procscan;
 mod report;
 mod roblox_api;
+mod servers;
 mod settings;
 mod sober;
 mod stores;

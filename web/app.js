@@ -7,8 +7,8 @@ const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '
 const icon = (n) => `<svg aria-hidden="true"><use href="#i-${n}"/></svg>`;
 // Launcher colors come from CSS variables, so a theme change restyles charts in place.
 const lc = (l) => `var(--c-${String(l).replace(/[^a-z]/g, '')}, var(--accent))`;
-const LNAME = { roblox: 'Roblox', ea: 'EA', ubisoft: 'Ubisoft', battlenet: 'Battle.net', epic: 'Epic', gog: 'GOG', wine: 'Wine', native: 'Native', steam: 'Steam' };
-const LORDER = ['roblox', 'ea', 'ubisoft', 'battlenet', 'epic', 'gog', 'wine', 'native', 'steam'];
+const LNAME = { roblox: 'Roblox', ea: 'EA', ubisoft: 'Ubisoft', battlenet: 'Battle.net', epic: 'Epic', gog: 'GOG', wine: 'Wine', native: 'Native', steam: 'Steam', modrinth: 'Modrinth', prism: 'Prism Launcher' };
+const LORDER = ['roblox', 'ea', 'ubisoft', 'battlenet', 'epic', 'gog', 'wine', 'native', 'modrinth', 'prism', 'steam'];
 /** Metric visibility from Settings (everything shows until the server says otherwise). */
 const M = (k) => !(live.metrics && live.metrics[k] === false);
 const fmtMs = (v) => (v == null ? '—' : `${(Math.round(v * 10) / 10).toFixed(1)} ms`);
@@ -197,7 +197,7 @@ async function pollLive() {
   } catch {
     live = { running: false, items: [], offline: true };
   }
-  const sig = JSON.stringify(live.items.map((i) => [i.id, i.started_at, i.name, i.icon, i.banner])) + live.running;
+  const sig = JSON.stringify(live.items.map((i) => [i.id, i.started_at, i.name, i.icon, i.banner, i.server?.key, i.server?.label])) + live.running;
   if (sig !== liveSig) {
     liveSig = sig;
     renderSideLive();
@@ -245,6 +245,7 @@ function heroHTML() {
         <div class="eyebrow"><span class="dot live"></span>Live now${main.in_menus ? ' · in menus' : ''}</div>
         <h2><a href="${gameHref(main.id)}">${esc(main.name)}</a></h2>
         <div class="meta">${pill(main.launcher, main.runner)}${M('patch_badges') && main.runtime && main.runtime !== 'native' ? `<span class="tag" data-tip="Compatibility runtime">${esc(main.runtime)}</span>` : ''}${links.join('')}</div>
+        ${main.server ? `<div class="srv-now"><span class="lbl">${main.server.kind === 'source' && main.server.label.endsWith('(local)') ? 'Map' : 'Server'}</span><b>${esc(main.server.label)}</b><span class="faint">for <span class="js-timer" data-start="${main.server.started_at}">${clock(nowSec() - main.server.started_at)}</span></span></div>` : ''}
         <div class="perf-strip" id="hero-perf">${perfStrip(main)}</div>
       </div>
       <div class="timer"><span class="js-timer" data-start="${main.started_at}">${clock(nowSec() - main.started_at)}</span>
@@ -591,6 +592,7 @@ async function viewGame(id) {
       ${stat('Last played', esc(g.last_played_label || '—'), '', 'kpi-date')}
     </div>
     ${gamePerfHTML(g.perf)}
+    ${gameServersHTML(g)}
     <div class="section"><div class="grid-2">
       <div class="card chart-card"><div class="ch-head"><div><h3>Time of day</h3><div class="ch-sub">${ins.peak_hour != null ? `Usually around ${pad2(ins.peak_hour)}:00` : 'No tracked sessions yet'}</div></div>${ins.archetype ? `<span class="archetype">${icon('moon')}${esc(ins.archetype)}</span>` : ''}</div>${hoursChart(ins.hours, ins.peak_hour)}</div>
       <div class="card chart-card"><div class="ch-head"><div><h3>Day of week</h3></div></div>${dowChart(ins.dow)}</div>
@@ -600,7 +602,33 @@ async function viewGame(id) {
     <div class="section"><div class="section-head"><h2>Sessions</h2><span class="hint">${sess.length} session${sess.length === 1 ? '' : 's'}</span></div>
       ${sess.length ? sessionGroups(sess) : '<div class="card empty"><b>No timestamped sessions</b>Only RoPro baseline time so far.</div>'}</div>`;
 }
-afterRender.game = () => bindSessionActions(main);
+afterRender.game = () => {
+  bindSessionActions(main);
+  $('#srv-track')?.addEventListener('change', async (e) => {
+    const c = e.currentTarget;
+    try {
+      await post('/api/games/servers', { id: c.dataset.id, track: c.checked });
+      toast(c.checked ? 'Server tracking on for this game' : 'Server tracking off for this game');
+    } catch (err) { toast(err.message, true); c.checked = !c.checked; }
+  });
+};
+
+/** Servers / matches a game was played on, plus the per-game opt-out. */
+function gameServersHTML(g) {
+  const list = g.servers || [];
+  const toggle = `<label class="toggle"><input type="checkbox" id="srv-track" data-id="${esc(g.id)}" ${g.track_servers !== false ? 'checked' : ''}><span class="sw"></span>Track servers</label>`;
+  if (!list.length) {
+    // Only offer the switch where it matters: games that can have servers.
+    return g.kind === 'app' ? `<div class="section"><div class="section-head"><h2>Servers</h2>${toggle}</div>
+      <div class="card"><div class="empty" style="padding:18px"><b>No servers yet</b>Multiplayer servers and matches show up here while you play.</div></div></div>` : '';
+  }
+  const total = list.reduce((a, x) => a + x.total_secs, 0);
+  const rows = list.map((x) => `<tr><td><div class="srv-name">${esc(x.label)}</div><div class="faint" style="font-size:11.5px">${esc(x.kind === 'socket' ? 'from network connections' : x.kind === 'source' ? 'from console.log' : 'from latest.log')}</div></td>
+    <td class="r">${esc(hrs(x.total_secs))}</td><td class="r"><div class="share"><i style="width:${total ? Math.max(2, (x.total_secs / total) * 100) : 0}%"></i></div></td>
+    <td class="r">${nf.format(x.visits)}</td><td>${esc(x.last_played_label)}</td>${M('avg_fps') ? `<td class="r">${fmtFps(x.avg_fps)}</td>` : ''}</tr>`).join('');
+  return `<div class="section"><div class="section-head"><h2>Servers</h2><div style="display:flex;gap:14px;align-items:center"><span class="hint">${list.length} server${list.length === 1 ? '' : 's'} · ${esc(hrs(total))} on servers</span>${toggle}</div></div>
+    <div class="card" style="overflow:auto"><table class="tbl srvtbl"><thead><tr><th>Server</th><th class="r">Time</th><th class="r">Share</th><th class="r">Visits</th><th>Last played</th>${M('avg_fps') ? '<th class="r">Avg FPS</th>' : ''}</tr></thead><tbody>${rows}</tbody></table></div></div>`;
+}
 
 /** Delta badge: green when the change is good for the player. */
 function deltaBadge(pct, higherIsBetter, label) {
@@ -677,10 +705,17 @@ function sessionRow(s) {
   return `<div class="srow" data-sid="${esc(s.id)}">
     ${img(s.icon, 'icon-img', '', mono(s.game))}
     <div class="what"><div class="n"><a href="${gameHref(s.game_id)}">${esc(s.game)}</a></div>
-      <div class="d">${esc(s.game)} played for <b>${esc(durLong(s.duration_secs))}</b> from ${esc(s.time_range)} on ${esc(s.date_label)}${M('avg_fps') && s.perf?.avg_fps != null ? ` · <b>${fmtFps(s.perf.avg_fps)}</b> avg FPS` : ''}${M('p1_low') && s.perf?.p1_low_fps != null ? ` · ${fmtFps(s.perf.p1_low_fps)} 1% low` : ''}</div></div>
+      <div class="d">${esc(s.game)} played for <b>${esc(durLong(s.duration_secs))}</b> from ${esc(s.time_range)} on ${esc(s.date_label)}${M('avg_fps') && s.perf?.avg_fps != null ? ` · <b>${fmtFps(s.perf.avg_fps)}</b> avg FPS` : ''}${M('p1_low') && s.perf?.p1_low_fps != null ? ` · ${fmtFps(s.perf.p1_low_fps)} 1% low` : ''}</div>${serverChips(s.servers)}</div>
     <div class="tags">${envTags(s.env)}${s.open ? '<span class="live-badge"><span class="dot live"></span>LIVE</span>' : ''}${s.source === 'backfill' ? '<span class="tag" data-tip="Rebuilt from Sober logs">backfill</span>' : ''}${pill(s.launcher)}${link}</div>
     <div class="acts">${s.perf || s.open ? `<button class="btn icon sm ghost" data-perf="${esc(s.id)}" data-tip="Performance">${icon('pulse')}</button>` : ''}${s.open ? '' : `<button class="btn icon sm ghost" data-split="${esc(s.id)}" data-tip="Split this session">${icon('scissors')}</button><button class="btn icon sm ghost danger" data-del="${esc(s.id)}" data-tip="Delete this session">${icon('trash')}</button>`}</div>
   </div>`;
+}
+
+/** "on play.example.org 1h 02m · other.net 12m" under a session. */
+function serverChips(list) {
+  if (!list || !list.length) return '';
+  const shown = list.slice(0, 3).map((x) => `<span class="srv-chip${x.open ? ' live' : ''}" data-tip="${esc(x.time_range)}">${esc(x.label)} <span class="faint">${esc(dur(x.duration_secs))}</span></span>`).join('');
+  return `<div class="srv-chips"><span class="faint">on</span>${shown}${list.length > 3 ? `<span class="faint">+${list.length - 3} more</span>` : ''}</div>`;
 }
 
 function sessionGroups(list) {
@@ -822,7 +857,8 @@ function drawPerf(box) {
   const pills = SERIES.map((sr) => `<button class="spill ${off.includes(sr.k) ? 'off' : ''}" data-series="${sr.k}" ${has(sr.k) ? '' : 'disabled data-tip="Not recorded for this session"'}><i style="background:${sr.color}"></i>${sr.label}</button>`).join('');
   const chart = M('session_chart') ? `<div class="perf-chart-head"><div class="legend">${pills}</div><span class="hint">${rows.length ? `${rows.length} buckets · hover for values` : ''}</span></div>
     ${rows.length ? perfChart(t, off) : '<div class="empty" style="padding:18px"><b>No telemetry for this session</b>Backfilled and pre-v0.3 sessions have none.</div>'}` : '';
-  box.innerHTML = `${env}<div class="perf-stats">${stats}</div>${chart}`;
+  const srv = (t.servers || []).length ? `<div class="perf-srv"><span class="lbl">Servers</span>${t.servers.map((x) => `<span class="srv-chip">${esc(x.label)} <span class="faint">${esc(dur(x.duration_secs))}${M('avg_fps') && x.avg_fps != null ? ` · ${fmtFps(x.avg_fps)} FPS` : ''}</span></span>`).join('')}</div>` : '';
+  box.innerHTML = `${env}${srv}<div class="perf-stats">${stats}</div>${chart}`;
   box.querySelector('.perf-chart-head')?.addEventListener('click', (e) => {
     const b = e.target.closest('[data-series]');
     if (!b || b.disabled) return;
@@ -1051,6 +1087,13 @@ async function viewSettings() {
       ${numRow('polling', 'trim_secs', p.trim_secs, 'Trim session edges', 'Ignore the first and last seconds of each log (menus, shader compile).', 0, 120, 's')}
     </section>
     <section class="card pad set-sec" id="set-sources"><h2>Tracking sources</h2><p class="faint">Turned-off sources are not tracked. Their past sessions remain.</p>${sources}</section>
+    <section class="card pad set-sec" id="set-servers"><h2>Servers &amp; matches</h2><p class="faint">Time on each multiplayer server is kept next to the game's own session, so it never counts twice.</p>
+      ${sw('servers', 'track_servers', s.servers.track_servers, 'Track servers', 'Minecraft from logs/latest.log, Source games from console.log (-condebug), others from their connections.')}
+      ${sw('servers', 'socket_detection', s.servers.socket_detection, 'Detect from network connections', 'For games without a log to read. Loopback, broadcast, DNS and HTTP(S) are ignored.')}
+      ${numRow('servers', 'min_secs', s.servers.min_secs, 'Minimum connection time', 'A connection must stay up this long before it counts as a server.', 5, 600, 's')}
+      ${sw('servers', 'resolve_names', s.servers.resolve_names, 'Look up server names', 'Reverse DNS, and Steam’s server query sent to the server you are on.')}
+      ${s.servers.ignore.length ? `<div class="set-row"><span class="set-l"><b>Not tracked</b><span class="faint">${esc(s.servers.ignore.join(', '))} · turn back on from the game’s page</span></span></div>` : ''}
+    </section>
     <section class="card pad set-sec" id="set-metrics"><h2>Telemetry &amp; metric visibility</h2>
       ${sw('telemetry', 'enabled', s.telemetry.enabled, 'Collect telemetry', 'FPS, load, clocks, temperatures and memory while a game runs.')}
       <div class="set-grid">${metrics}</div></section>

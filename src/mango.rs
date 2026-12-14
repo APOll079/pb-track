@@ -334,6 +334,13 @@ fn row_hw(r: &Row) -> [Option<f64>; 12] {
 /// Read a whole log: filter stalls and trim the edges, then compute statistics.
 /// Rows are streamed; memory use does not depend on the log's length.
 pub fn analyze(text_reader: impl BufRead, f: &Filter) -> FileStats {
+    analyze_window(text_reader, f, None)
+}
+
+/// Like `analyze`, restricted to rows whose time since the log's first row is
+/// inside `window` (seconds), e.g. the part of a log played on one server.
+/// Edge trimming still applies to the log's own start and end only.
+pub fn analyze_window(text_reader: impl BufRead, f: &Filter, window: Option<(f64, f64)>) -> FileStats {
     // Pass 1 needs the log's total duration to trim the end, so rows are kept
     // as compact (t, fps, ft) triples plus running hardware sums (hardware is not trimmed).
     let mut cols: Option<Cols> = None;
@@ -341,6 +348,8 @@ pub fn analyze(text_reader: impl BufRead, f: &Filter) -> FileStats {
     let mut sys = None;
     let mut frames: Vec<(f32, f32, f32)> = Vec::new();
     let mut hw = [Stat::default(); 12];
+    // With a window, hardware is kept per row and summed once times are known.
+    let mut hw_rows: Vec<[f32; 12]> = Vec::new();
     let mut el: Vec<f64> = Vec::new();
     let mut rows = 0u64;
     let mut t_ft = 0.0f64;
@@ -360,8 +369,12 @@ pub fn analyze(text_reader: impl BufRead, f: &Filter) -> FileStats {
         };
         let Some(r) = parse_row(&line, c) else { continue };
         rows += 1;
-        for (i, v) in row_hw(&r).into_iter().enumerate() {
-            hw[i].add(v);
+        if window.is_some() {
+            hw_rows.push(row_hw(&r).map(|v| v.map(|x| x as f32).unwrap_or(f32::NAN)));
+        } else {
+            for (i, v) in row_hw(&r).into_iter().enumerate() {
+                hw[i].add(v);
+            }
         }
         if let Some(e) = r.elapsed {
             el.push(e);
@@ -382,6 +395,18 @@ pub fn analyze(text_reader: impl BufRead, f: &Filter) -> FileStats {
         (0..frames.len()).map(|i| i as f64 * per).collect()
     };
     let dur = times.last().copied().unwrap_or(0.0);
+    let in_window = |t: f64| window.is_none_or(|(a, b)| t >= a && t <= b);
+    let mut win_rows = 0u64;
+    if window.is_some() {
+        for (i, h) in hw_rows.iter().enumerate() {
+            if in_window(times[i]) {
+                win_rows += 1;
+                for (j, v) in h.iter().enumerate() {
+                    hw[j].add((!v.is_nan()).then_some(*v as f64));
+                }
+            }
+        }
+    }
     let mut fps_h = Hist::new(FPS_MAX, 0.1);
     let mut ft_h = Hist::new(1000.0, 0.05);
     let mut fps = Stat::default();
@@ -390,7 +415,7 @@ pub fn analyze(text_reader: impl BufRead, f: &Filter) -> FileStats {
     let mut stalls = 0;
     for (i, (_, fp, fm)) in frames.iter().enumerate() {
         let t = times[i];
-        if t < f.trim_secs || t > dur - f.trim_secs {
+        if t < f.trim_secs || t > dur - f.trim_secs || !in_window(t) {
             continue;
         }
         let r = Row { fps: (*fp > 0.0).then_some(*fp as f64), ft_ms: (*fm > 0.0).then_some(*fm as f64), ..Default::default() };
@@ -408,11 +433,15 @@ pub fn analyze(text_reader: impl BufRead, f: &Filter) -> FileStats {
             ft_h.add(v, 1);
         }
     }
+    let span = match window {
+        Some((a, b)) => (b.min(dur) - a.max(0.0)).max(0.0),
+        None => dur,
+    };
     let mut out = FileStats {
-        rows,
+        rows: if window.is_some() { win_rows } else { rows },
         used_rows: fps_h.count(),
         stall_rows: stalls,
-        duration_secs: r1(dur),
+        duration_secs: r1(span),
         avg_fps: fps.avg(),
         median_fps: fps_h.q(0.5).map(r1),
         high_fps: fps_h.q(0.99).map(r1),
@@ -456,6 +485,18 @@ fn pick_low(summary: Option<f64>, computed: Option<f64>, f: &Filter) -> (Option<
     match summary {
         Some(v) if !(f.enabled && v < f.min_fps && computed.is_some()) => (Some(r1(v)), true),
         _ => (computed, false),
+    }
+}
+
+/// Log-name stems a game's MangoHud logs use besides its executable's own:
+/// MangoHud names logs after the process, so Minecraft's are `java_*.csv`.
+pub fn extra_stems(key: &str) -> &'static [&'static str] {
+    if key == "roblox" {
+        &["sober", "roblox"]
+    } else if key == crate::procscan::MINECRAFT_KEY || key.starts_with("mc:") {
+        &["java", "minecraft"]
+    } else {
+        &[]
     }
 }
 
@@ -775,8 +816,10 @@ pub fn ingest(db: &Db, cfg: &Config) -> Result<IngestReport> {
                     Some(v) => v.clone(),
                     None => {
                         let mut v = db.exe_stems(&canon)?;
-                        if canon == "roblox" {
-                            v.push("sober".into());
+                        for x in extra_stems(&canon) {
+                            if !v.iter().any(|y| y == x) {
+                                v.push(x.to_string());
+                            }
                         }
                         stems_cache.insert(canon.clone(), v.clone());
                         v
@@ -817,6 +860,33 @@ pub fn ingest(db: &Db, cfg: &Config) -> Result<IngestReport> {
                             now
                         ],
                     )?;
+                    // The part of the log played on each server of this session.
+                    for (kid, k0, k1) in server_children(db, id)? {
+                        let (w0, w1) = ((k0 - start) as f64, (k1.min(end) - start) as f64);
+                        if w1 - w0.max(0.0) < 10.0 {
+                            continue;
+                        }
+                        let file = std::fs::File::open(&p)?;
+                        let ss = analyze_window(std::io::BufReader::new(file), &filter, Some((w0, w1)));
+                        if ss.rows == 0 {
+                            continue;
+                        }
+                        let ksid = format!("s{kid}");
+                        db.conn.execute(
+                            "INSERT INTO mango_slices(path, session_id, stats, driver, kernel) VALUES (?1, ?2, ?3, ?4, ?5)
+                             ON CONFLICT(path, session_id) DO UPDATE SET stats = ?3, driver = ?4, kernel = ?5",
+                            params![
+                                ps,
+                                ksid,
+                                serde_json::to_string(&ss)?,
+                                st.sys.as_ref().and_then(|s| s.driver.clone()),
+                                st.sys.as_ref().and_then(|s| s.kernel.clone())
+                            ],
+                        )?;
+                        if !touched.contains(&ksid) {
+                            touched.push(ksid);
+                        }
+                    }
                     if !touched.contains(&sid) {
                         touched.push(sid);
                     }
@@ -841,11 +911,25 @@ pub fn ingest(db: &Db, cfg: &Config) -> Result<IngestReport> {
     Ok(rep)
 }
 
+/// Server sessions (id, start, end) under a game session.
+fn server_children(db: &Db, parent: i64) -> Result<Vec<(i64, i64, i64)>> {
+    let mut st = db.conn.prepare(
+        "SELECT id, started_at, COALESCE(ended_at, last_seen) FROM server_sessions WHERE parent_session_id = ?1 AND ended_at IS NOT NULL",
+    )?;
+    let r = st.query_map([parent], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
+    Ok(r.collect::<std::result::Result<_, _>>()?)
+}
+
 /// Combine every ingested log of a session (row-weighted) into its summary and
-/// mark it `mango_ingested = 1`.
+/// mark it `mango_ingested = 1`. Server sessions (`s<id>`) use their log slices.
 pub fn fold_session(db: &Db, sid: &str) -> Result<()> {
     let list: Vec<(String, Option<String>, Option<String>)> = {
-        let mut st = db.conn.prepare("SELECT stats, driver, kernel FROM mango_files WHERE session_id = ?1 AND status IN ('ingested', 'deleted')")?;
+        let q = if sid.starts_with('s') {
+            "SELECT stats, driver, kernel FROM mango_slices WHERE session_id = ?1"
+        } else {
+            "SELECT stats, driver, kernel FROM mango_files WHERE session_id = ?1 AND status IN ('ingested', 'deleted')"
+        };
+        let mut st = db.conn.prepare(q)?;
         let r = st.query_map([sid], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
         r.collect::<std::result::Result<_, _>>()?
     };
@@ -1188,6 +1272,51 @@ fps,frametime,cpu_load,cpu_power,gpu_load,cpu_temp,gpu_temp,gpu_core_clock,gpu_m
         assert!(name_time("game_2026-12-14_10-00-00").is_some());
         assert!(name_time("game").is_none());
         assert!(is_summary(Path::new("/x/Game_2026-12-14_10-00-00_summary.csv")));
+    }
+
+    #[test]
+    fn ingest_java_logs_into_minecraft_and_server_slices() {
+        use chrono::TimeZone;
+        let db = crate::db::test_db();
+        let now = crate::util::now();
+        let t0 = now - 7200;
+        db.upsert_game("native:minecraft", "Minecraft", "native", "/usr/bin/java", "native", None, t0).unwrap();
+        let g = db.start_session("native:minecraft", t0).unwrap();
+        let s = db.start_server_session("native:minecraft", "mc:play.example.org", "play.example.org", "minecraft", None, g, t0 + 100).unwrap();
+        db.end_server_session(s, t0 + 400, 60).unwrap();
+        db.end_session(g, t0 + 600, 60).unwrap();
+
+        let dir = std::env::temp_dir().join(format!("pbt-mc-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let name = chrono::Local.timestamp_opt(t0, 0).unwrap().format("java_%Y-%m-%d_%H-%M-%S.csv").to_string();
+        let p = dir.join(name);
+        let mut text = String::from("fps,frametime,cpu_load,gpu_load,elapsed\n");
+        for i in 0..6000 {
+            let t = i as f64 / 10.0;
+            let fps = if (100.0..=400.0).contains(&t) { 144.0 } else { 60.0 };
+            text.push_str(&format!("{fps},{},30,90,{}\n", 1000.0 / fps, (t * 1e9) as i64));
+        }
+        std::fs::write(&p, text).unwrap();
+        let f = std::fs::File::options().write(true).open(&p).unwrap();
+        f.set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs((t0 + 600) as u64)).unwrap();
+        drop(f);
+
+        let mut cfg = Config::default();
+        cfg.telemetry.mangohud_log_dir = dir.to_string_lossy().to_string();
+        let rep = ingest(&db, &cfg).unwrap();
+        assert_eq!(rep.ingested, 1, "java_*.csv matched to the Minecraft session");
+        let fps = |sid: String| -> f64 { db.conn.query_row("SELECT avg_fps FROM session_perf WHERE session_id = ?1", [sid], |r| r.get(0)).unwrap() };
+        let game = fps(format!("a{g}"));
+        let server = fps(format!("s{s}"));
+        assert!(game > 80.0 && game < 120.0, "whole session mixes menus and server: {game}");
+        assert!((server - 144.0).abs() < 1.0, "server slice only: {server}");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn conf_helper_autostarts_logging() {
+        let w = wanted(&Config::default());
+        assert!(w.contains(&("autostart_log".to_string(), "1".to_string())));
     }
 
     #[test]

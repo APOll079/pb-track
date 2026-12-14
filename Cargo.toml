@@ -1,6 +1,6 @@
 [package]
 name = "pb-track"
-version = "0.4.0"
+version = "0.5.0"
 license = "MIT"
 description = "Lightweight Linux playtime tracker for Sober (Roblox) and Wine/Proton games"
 edition = "2021"

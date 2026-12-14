@@ -50,6 +50,20 @@ pub struct Sess {
     pub source: String,
 }
 
+/// Time on one server / match, inside a game session (never counted twice).
+#[derive(Debug, Clone)]
+pub struct SrvSess {
+    pub id: String,
+    pub game: String,
+    pub key: String,
+    pub label: String,
+    pub kind: String,
+    pub parent: Option<String>,
+    pub start: i64,
+    pub end: i64,
+    pub open: bool,
+}
+
 pub struct Model {
     pub tz: Tz,
     pub now: i64,
@@ -63,6 +77,10 @@ pub struct Model {
     pub perf: HashMap<String, crate::telemetry::PerfSummary>,
     /// Driver / kernel / runtime tags by session id.
     pub envs: HashMap<String, crate::telemetry::Env>,
+    /// Server sessions, newest first.
+    pub servers: Vec<SrvSess>,
+    /// Games opted out of server tracking (false).
+    pub track_servers: HashMap<String, bool>,
 }
 
 #[derive(Default, Clone, Debug)]
@@ -98,6 +116,8 @@ pub fn launcher_label(l: &str) -> &'static str {
         "epic" => "Epic",
         "gog" => "GOG",
         "native" => "Native",
+        "modrinth" => "Modrinth",
+        "prism" => "Prism Launcher",
         _ => "Wine",
     }
 }
@@ -218,7 +238,35 @@ impl Model {
         }
         let perf = crate::telemetry::all_summaries(db).unwrap_or_default();
         let envs = crate::telemetry::all_envs(db).unwrap_or_default();
-        Ok(Model { tz, now, entries, idx, sessions, baseline, baseline_rows, perf, envs })
+        let mut servers = Vec::new();
+        for r in db.server_sessions()? {
+            let open = r.ended_at.is_none();
+            let end = match r.ended_at {
+                Some(e) => e,
+                None if live => now,
+                None => r.last_seen,
+            };
+            if end <= r.started_at {
+                continue;
+            }
+            servers.push(SrvSess {
+                id: format!("s{}", r.id),
+                game: merges.get(&r.game_key).cloned().unwrap_or(r.game_key),
+                key: r.server_key,
+                label: r.label,
+                kind: r.kind,
+                parent: r.parent_session_id.map(|p| format!("a{p}")),
+                start: r.started_at,
+                end,
+                open,
+            });
+        }
+        servers.sort_by(|a, b| b.start.cmp(&a.start));
+        let track_servers = entries
+            .iter()
+            .map(|e| (e.id.clone(), cfg.servers_for(&e.id, e.raw_name.as_deref().unwrap_or(&e.name))))
+            .collect();
+        Ok(Model { tz, now, entries, idx, sessions, baseline, baseline_rows, perf, envs, servers, track_servers })
     }
 
     pub fn entry(&self, id: &str) -> Option<&Entry> {
@@ -357,7 +405,64 @@ impl Model {
             "start_local": tz::fmt_local(self.tz, s.start, "%Y-%m-%d %H:%M"),
             "perf": self.perf.get(&s.id),
             "env": self.envs.get(&s.id),
+            "servers": self.servers_of(&s.id),
         })
+    }
+
+    /// Server sessions inside one game session, in play order.
+    pub fn servers_of(&self, sid: &str) -> Vec<Value> {
+        let mut v: Vec<&SrvSess> = self.servers.iter().filter(|x| x.parent.as_deref() == Some(sid)).collect();
+        v.sort_by_key(|x| x.start);
+        v.into_iter()
+            .map(|x| {
+                json!({
+                    "id": x.id, "key": x.key, "label": x.label, "kind": x.kind, "open": x.open,
+                    "start": x.start, "end": x.end, "duration_secs": x.end - x.start,
+                    "time_range": tz::session_label(self.tz, x.start, x.end, self.now).0,
+                    "avg_fps": self.perf.get(&x.id).and_then(|p| p.avg_fps),
+                })
+            })
+            .collect()
+    }
+
+    /// Every server a game was played on: total time, visits, last visit, FPS.
+    pub fn game_servers(&self, id: &str) -> Vec<Value> {
+        struct Agg<'a> {
+            label: &'a str,
+            kind: &'a str,
+            secs: i64,
+            visits: i64,
+            last: i64,
+            fps_sum: f64,
+            fps_n: i64,
+        }
+        let mut by: HashMap<&str, Agg> = HashMap::new();
+        // Newest first, so the label is the latest one.
+        for x in self.servers.iter().filter(|x| x.game == id) {
+            let a = by.entry(&x.key).or_insert(Agg { label: &x.label, kind: &x.kind, secs: 0, visits: 0, last: 0, fps_sum: 0.0, fps_n: 0 });
+            a.secs += x.end - x.start;
+            a.visits += 1;
+            a.last = a.last.max(x.end);
+            if let Some(p) = self.perf.get(&x.id) {
+                if let (Some(f), n) = (p.avg_fps, p.fps_sample_count) {
+                    if n > 0 {
+                        a.fps_sum += f * n as f64;
+                        a.fps_n += n;
+                    }
+                }
+            }
+        }
+        let mut v: Vec<(&str, Agg)> = by.into_iter().collect();
+        v.sort_by(|a, b| b.1.secs.cmp(&a.1.secs).then(a.0.cmp(b.0)));
+        v.into_iter()
+            .map(|(k, a)| {
+                json!({
+                    "key": k, "label": a.label, "kind": a.kind, "total_secs": a.secs, "visits": a.visits,
+                    "last_played": a.last, "last_played_label": tz::fmt_local(self.tz, a.last, "%b %-d, %Y"),
+                    "avg_fps": (a.fps_n > 0).then(|| (a.fps_sum / a.fps_n as f64 * 10.0).round() / 10.0),
+                })
+            })
+            .collect()
     }
 
     /// Lifetime performance of a game, its driver/runtime groups and a
@@ -648,6 +753,8 @@ impl Model {
         v["session_list"] = json!(sess);
         v["insights"] = self.insights(None, Some(id));
         v["perf"] = self.game_perf(id);
+        v["servers"] = json!(self.game_servers(id));
+        v["track_servers"] = json!(self.track_servers.get(id).copied().unwrap_or(true));
         v["first_played_label"] =
             json!(if t.first_played > 0 { Some(tz::fmt_local(self.tz, t.first_played, "%b %-d, %Y")) } else { None });
         Some(v)
@@ -675,6 +782,11 @@ impl Model {
                 "duration_secs": s.end - s.start, "open": s.open,
                 "perf": self.perf.get(&s.id),
                 "env": self.envs.get(&s.id),
+            })).collect::<Vec<_>>(),
+            "server_sessions": self.servers.iter().map(|x| json!({
+                "id": x.id, "game_id": x.game, "server_key": x.key, "server": x.label, "kind": x.kind,
+                "session_id": x.parent, "start": tz::iso(self.tz, x.start), "end": tz::iso(self.tz, x.end),
+                "duration_secs": x.end - x.start, "perf": self.perf.get(&x.id),
             })).collect::<Vec<_>>(),
             "baseline": self.baseline_rows.iter().map(|(g, p, secs)| json!({
                 "game_id": g, "game": self.entry(g).map(|e| e.name.clone()),

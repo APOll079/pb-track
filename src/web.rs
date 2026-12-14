@@ -97,6 +97,7 @@ pub fn router(db: Db, port: u16) -> Router {
         .route("/api/games/alias", post(api_alias))
         .route("/api/games/ignore", post(api_ignore))
         .route("/api/games/merge", post(api_merge))
+        .route("/api/games/servers", post(api_game_servers))
         .route("/api/games/{id}", get(api_game))
         .route("/api/games/{id}/perf", get(api_game_perf))
         .route("/api/settings", get(api_settings).post(api_settings_set).patch(api_settings_set))
@@ -202,7 +203,7 @@ async fn api_live(State(st): State<St>) -> Response {
                 "icon": media::url_for(&id, &name, Kind::Icon),
                 "banner": media::url_for(&id, &name, Kind::Banner),
                 "started_at": g.started_at, "roblox_url": null, "in_menus": false,
-                "perf": g.perf,
+                "perf": g.perf, "server": g.server,
             }));
         }
     }
@@ -263,7 +264,23 @@ async fn api_telemetry(State(st): State<St>, Path(id): Path<String>) -> Response
         let summary = crate::telemetry::load_summary(&db, &id)?;
         let rows = crate::telemetry::timeline(&db, &id)?;
         let env = crate::telemetry::load_env(&db, &id)?;
+        // Servers played during a game session, with their own averages.
+        let servers: Vec<Value> = match id.strip_prefix('a').and_then(|n| n.parse::<i64>().ok()) {
+            Some(n) => db
+                .server_sessions()?
+                .into_iter()
+                .filter(|r| r.parent_session_id == Some(n))
+                .map(|r| {
+                    let end = r.ended_at.unwrap_or(r.last_seen);
+                    let avg = crate::telemetry::load_summary(&db, &format!("s{}", r.id)).ok().flatten().and_then(|p| p.avg_fps);
+                    json!({ "id": format!("s{}", r.id), "label": r.label, "kind": r.kind, "start": r.started_at, "end": end,
+                            "duration_secs": end - r.started_at, "avg_fps": avg })
+                })
+                .collect(),
+            None => Vec::new(),
+        };
         Ok(json!({
+            "servers": servers,
             "env": env,
             "id": id, "start": start, "end": end, "open": end.is_none(),
             "duration_secs": end.unwrap_or_else(crate::util::now) - start,
@@ -421,6 +438,23 @@ async fn api_ignore(State(st): State<St>, Json(b): Json<IgnoreB>) -> Response {
     })();
     match r {
         Ok(()) => Json(json!({ "ok": true })).into_response(),
+        Err(e) => bad(e),
+    }
+}
+
+#[derive(Deserialize)]
+struct ServersB {
+    id: String,
+    track: bool,
+}
+
+/// Per-game opt-out of server tracking.
+async fn api_game_servers(Json(b): Json<ServersB>) -> Response {
+    if b.id.is_empty() || b.id.len() > 300 || b.id.contains('\n') {
+        return bad(anyhow::anyhow!("bad game id"));
+    }
+    match config::set_server_tracking(&b.id, b.track) {
+        Ok(_) => Json(json!({ "ok": true, "track": b.track })).into_response(),
         Err(e) => bad(e),
     }
 }

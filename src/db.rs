@@ -14,7 +14,7 @@ pub fn db_path() -> PathBuf {
     data_dir().join("pb-track.db")
 }
 
-pub const SCHEMA_VERSION: i64 = 4;
+pub const SCHEMA_VERSION: i64 = 5;
 
 /// v3: per-session performance summaries and a bucketed timeline.
 /// `session_id` is the dashboard id: "a<rowid>" (app) or "r<rowid>" (Roblox).
@@ -52,6 +52,40 @@ CREATE TABLE IF NOT EXISTS telemetry (
 
 /// v4: environment tags per session, ingested MangoHud logs, store playtime
 /// baselines. Columns are added with ALTER TABLE in `migrate`; nothing is dropped.
+/// v5: the server / match a game was on, next to (not instead of) the game's
+/// own session. Rows are `s<id>` in telemetry and never count toward totals.
+const SCHEMA_V5: &str = r#"
+CREATE TABLE IF NOT EXISTS server_sessions (
+    id                INTEGER PRIMARY KEY,
+    game_key          TEXT NOT NULL,
+    server_key        TEXT NOT NULL,
+    label             TEXT NOT NULL,
+    kind              TEXT NOT NULL,
+    address           TEXT,
+    parent_session_id INTEGER,
+    started_at        INTEGER NOT NULL,
+    ended_at          INTEGER,
+    last_seen         INTEGER NOT NULL,
+    source            TEXT NOT NULL DEFAULT 'live'
+);
+CREATE INDEX IF NOT EXISTS server_sessions_parent ON server_sessions(parent_session_id);
+CREATE INDEX IF NOT EXISTS server_sessions_key ON server_sessions(server_key);
+-- MangoHud statistics for the part of a log that falls inside a server session.
+CREATE TABLE IF NOT EXISTS mango_slices (
+    path       TEXT NOT NULL,
+    session_id TEXT NOT NULL,
+    stats      TEXT NOT NULL,
+    driver     TEXT,
+    kernel     TEXT,
+    PRIMARY KEY (path, session_id)
+);
+CREATE TABLE IF NOT EXISTS server_names (
+    server_key  TEXT PRIMARY KEY,
+    name        TEXT NOT NULL,
+    resolved_at INTEGER NOT NULL
+);
+"#;
+
 const SCHEMA_V4: &str = r#"
 CREATE TABLE IF NOT EXISTS session_env (
     session_id  TEXT PRIMARY KEY,
@@ -201,6 +235,19 @@ pub struct AppGame {
 
 /// A timestamped session row. `id` is "a<rowid>" (app) or "r<rowid>" (Roblox experience).
 #[derive(Debug, Clone)]
+pub struct ServerSession {
+    pub id: i64,
+    pub game_key: String,
+    pub server_key: String,
+    pub label: String,
+    pub kind: String,
+    pub parent_session_id: Option<i64>,
+    pub started_at: i64,
+    pub ended_at: Option<i64>,
+    pub last_seen: i64,
+}
+
+#[derive(Debug, Clone)]
 pub struct RawSession {
     pub id: String,
     pub app_key: Option<String>,
@@ -327,6 +374,10 @@ impl Db {
                     return Err(e.context("migrating database to v4"));
                 }
             }
+        }
+        if version < 5 {
+            c.execute_batch(&format!("BEGIN; {SCHEMA_V5} PRAGMA user_version = 5; COMMIT;"))
+                .context("migrating database to v5")?;
         }
         // Idempotent: re-key history recorded under anti-cheat / bootstrap stubs.
         self.canonicalize_stubs().context("moving stub sessions to the real game")?;
@@ -460,6 +511,8 @@ impl Db {
     pub fn close_orphans(&self) -> Result<()> {
         self.conn.execute("UPDATE sessions SET ended_at = last_seen WHERE ended_at IS NULL", [])?;
         self.conn.execute("UPDATE roblox_sessions SET ended_at = last_seen WHERE ended_at IS NULL", [])?;
+        self.conn.execute("UPDATE server_sessions SET ended_at = last_seen WHERE ended_at IS NULL", [])?;
+        self.conn.execute("DELETE FROM server_sessions WHERE ended_at <= started_at", [])?;
         // A crash before the first heartbeat leaves nothing meaningful behind.
         self.conn.execute("DELETE FROM sessions WHERE ended_at <= started_at", [])?;
         self.conn.execute("DELETE FROM roblox_sessions WHERE ended_at <= started_at", [])?;
@@ -573,7 +626,93 @@ impl Db {
             "DELETE FROM sessions WHERE id = ?1 AND ended_at - started_at < ?2",
             params![id, min_secs],
         )?;
+        // A game session dropped as too short takes its server sessions along.
+        self.conn.execute(
+            "DELETE FROM server_sessions WHERE parent_session_id = ?1 AND NOT EXISTS (SELECT 1 FROM sessions WHERE id = ?1)",
+            [id],
+        )?;
         Ok(())
+    }
+
+    // ---------------------------------------------------------------- servers
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn start_server_session(&self, game: &str, server_key: &str, label: &str, kind: &str, address: Option<&str>, parent: i64, now: i64) -> Result<i64> {
+        self.conn.execute(
+            "INSERT INTO server_sessions(game_key, server_key, label, kind, address, parent_session_id, started_at, last_seen)
+             VALUES (?1, ?2, COALESCE((SELECT name FROM server_names WHERE server_key = ?2), ?3), ?4, ?5, ?6, ?7, ?7)",
+            params![game, server_key, label, kind, address, parent, now],
+        )?;
+        Ok(self.conn.last_insert_rowid())
+    }
+
+    pub fn end_server_session(&self, id: i64, end: i64, min_secs: i64) -> Result<()> {
+        self.conn.execute("UPDATE server_sessions SET ended_at = ?2, last_seen = ?2 WHERE id = ?1", params![id, end])?;
+        self.conn.execute("DELETE FROM server_sessions WHERE id = ?1 AND ended_at - started_at < ?2", params![id, min_secs])?;
+        Ok(())
+    }
+
+    /// The same server, left within `since`, under the same game session.
+    pub fn recent_ended_server_session(&self, server_key: &str, parent: i64, since: i64) -> Result<Option<(i64, i64)>> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT id, started_at FROM server_sessions WHERE server_key = ?1 AND parent_session_id = ?2
+                 AND ended_at IS NOT NULL AND ended_at >= ?3 ORDER BY ended_at DESC LIMIT 1",
+                params![server_key, parent, since],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?)
+    }
+
+    pub fn reopen_server_session(&self, id: i64, now: i64) -> Result<()> {
+        self.conn.execute("UPDATE server_sessions SET ended_at = NULL, last_seen = ?2 WHERE id = ?1", params![id, now])?;
+        Ok(())
+    }
+
+    pub fn heartbeat_server_session(&self, id: i64, now: i64) -> Result<()> {
+        self.conn.execute("UPDATE server_sessions SET last_seen = ?2 WHERE id = ?1", params![id, now])?;
+        Ok(())
+    }
+
+    /// A resolved name (A2S / reverse DNS) for a server, applied to its sessions.
+    pub fn set_server_name(&self, server_key: &str, name: &str, now: i64) -> Result<()> {
+        self.conn.execute(
+            "INSERT INTO server_names(server_key, name, resolved_at) VALUES (?1, ?2, ?3)
+             ON CONFLICT(server_key) DO UPDATE SET name = ?2, resolved_at = ?3",
+            params![server_key, name, now],
+        )?;
+        self.conn.execute("UPDATE server_sessions SET label = ?2 WHERE server_key = ?1", params![server_key, name])?;
+        Ok(())
+    }
+
+    pub fn set_server_session_label(&self, id: i64, label: &str) -> Result<()> {
+        self.conn.execute("UPDATE server_sessions SET label = ?2 WHERE id = ?1", params![id, label])?;
+        Ok(())
+    }
+
+    pub fn server_name(&self, server_key: &str) -> Result<Option<String>> {
+        Ok(self.conn.query_row("SELECT name FROM server_names WHERE server_key = ?1", [server_key], |r| r.get(0)).optional()?)
+    }
+
+    pub fn server_sessions(&self) -> Result<Vec<ServerSession>> {
+        let mut st = self.conn.prepare(
+            "SELECT id, game_key, server_key, label, kind, parent_session_id, started_at, ended_at, last_seen FROM server_sessions",
+        )?;
+        let rows = st.query_map([], |r| {
+            Ok(ServerSession {
+                id: r.get(0)?,
+                game_key: r.get(1)?,
+                server_key: r.get(2)?,
+                label: r.get(3)?,
+                kind: r.get(4)?,
+                parent_session_id: r.get(5)?,
+                started_at: r.get(6)?,
+                ended_at: r.get(7)?,
+                last_seen: r.get(8)?,
+            })
+        })?;
+        Ok(rows.collect::<std::result::Result<_, _>>()?)
     }
 
     /// The latest live session of `key` that ended at or after `since`, with its start.
@@ -1004,6 +1143,7 @@ impl Db {
         match t {
             "a" => Ok(("sessions", n)),
             "r" => Ok(("roblox_sessions", n)),
+            "s" => Ok(("server_sessions", n)),
             _ => bail!("bad session id"),
         }
     }
@@ -1029,23 +1169,48 @@ impl Db {
         let tx = self.conn.unchecked_transaction()?;
         tx.execute(&format!("DELETE FROM {table} WHERE id = ?1"), [n])?;
         crate::telemetry::delete(self, id)?;
+        if table == "sessions" {
+            let children: Vec<i64> = {
+                let mut st = tx.prepare("SELECT id FROM server_sessions WHERE parent_session_id = ?1")?;
+                let r = st.query_map([n], |r| r.get(0))?;
+                r.collect::<std::result::Result<_, _>>()?
+            };
+            for c in children {
+                tx.execute("DELETE FROM server_sessions WHERE id = ?1", [c])?;
+                crate::telemetry::delete(self, &format!("s{c}"))?;
+            }
+        }
         tx.commit()?;
         Ok(())
     }
 
     /// Split a finished session in two at `at`. Returns the new session's id.
     pub fn split_session(&self, id: &str, at: i64) -> Result<String> {
+        let tx = self.conn.unchecked_transaction()?;
+        let new_sid = self.split_rows(id, at)?;
+        tx.commit()?;
+        Ok(new_sid)
+    }
+
+    /// The work of `split_session`, inside the caller's transaction.
+    fn split_rows(&self, id: &str, at: i64) -> Result<String> {
         let (table, n) = Self::split_id(id)?;
         let Some((start, end)) = self.session_bounds(id)? else { bail!("no such session") };
         let Some(end) = end else { bail!("that session is still running") };
         if at <= start || at >= end {
             bail!("the split point must fall inside the session");
         }
-        let tx = self.conn.unchecked_transaction()?;
+        let tx = &self.conn;
         if table == "sessions" {
             tx.execute(
                 "INSERT INTO sessions(game_key, started_at, ended_at, last_seen, source)
                  SELECT game_key, ?2, ended_at, ended_at, source FROM sessions WHERE id = ?1",
+                params![n, at],
+            )?;
+        } else if table == "server_sessions" {
+            tx.execute(
+                "INSERT INTO server_sessions(game_key, server_key, label, kind, address, parent_session_id, started_at, ended_at, last_seen, source)
+                 SELECT game_key, server_key, label, kind, address, parent_session_id, ?2, ended_at, ended_at, source FROM server_sessions WHERE id = ?1",
                 params![n, at],
             )?;
         } else {
@@ -1059,7 +1224,23 @@ impl Db {
         tx.execute(&format!("UPDATE {table} SET ended_at = ?2, last_seen = ?2 WHERE id = ?1"), params![n, at])?;
         let new_sid = format!("{}{}", &id[..1], new_id);
         crate::telemetry::split(self, id, &new_sid, at - start, 2)?;
-        tx.commit()?;
+        if table == "sessions" {
+            // Server sessions follow the half they belong to; one that spans the
+            // split point is split as well.
+            let kids: Vec<(i64, i64, i64)> = {
+                let mut st = tx.prepare("SELECT id, started_at, COALESCE(ended_at, last_seen) FROM server_sessions WHERE parent_session_id = ?1")?;
+                let r = st.query_map([n], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
+                r.collect::<std::result::Result<_, _>>()?
+            };
+            for (k, s0, s1) in kids {
+                if s0 >= at {
+                    tx.execute("UPDATE server_sessions SET parent_session_id = ?2 WHERE id = ?1", params![k, new_id])?;
+                } else if s1 > at {
+                    let ks = self.split_rows(&format!("s{k}"), at)?;
+                    tx.execute("UPDATE server_sessions SET parent_session_id = ?2 WHERE id = ?1", params![&ks[1..], new_id])?;
+                }
+            }
+        }
         Ok(new_sid)
     }
 
@@ -1180,16 +1361,68 @@ mod tests {
         db.conn.execute_batch("PRAGMA user_version = 3").unwrap();
         db.upsert_game("wine:a.exe", "A.exe", "wine", "a", "wine", None, 1).unwrap();
         let id = db.start_session("wine:a.exe", 10).unwrap();
-        db.end_session(id, 100, 0).unwrap();
+        db.conn.execute("UPDATE sessions SET ended_at = 100, last_seen = 100 WHERE id = ?1", [id]).unwrap();
         db.conn.execute("INSERT INTO session_perf(session_id, avg_fps, updated_at) VALUES ('a1', 60, 1)", []).unwrap();
         db.migrate().unwrap();
         db.migrate().unwrap();
         let v: i64 = db.conn.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
-        assert_eq!(v, 4);
+        assert_eq!(v, SCHEMA_VERSION);
         assert_eq!(db.all_sessions().unwrap().len(), 1);
+        assert!(db.server_sessions().unwrap().is_empty());
+        assert!(has_column(&db.conn, "mango_slices", "stats").unwrap());
         let f: f64 = db.conn.query_row("SELECT avg_fps FROM session_perf WHERE session_id = 'a1'", [], |r| r.get(0)).unwrap();
         assert_eq!(f, 60.0);
         assert!(has_column(&db.conn, "telemetry", "gpu_temp").unwrap());
         assert!(has_column(&db.conn, "session_perf", "mango_ingested").unwrap());
+    }
+
+    #[test]
+    fn server_sessions_follow_their_game() {
+        let db = test_db();
+        let v: i64 = db.conn.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
+        assert_eq!(v, SCHEMA_VERSION);
+        db.upsert_game("native:minecraft", "Minecraft", "native", "/usr/bin/java", "native", None, 0).unwrap();
+        // Game session 1000..2000 with two servers.
+        let g = db.start_session("native:minecraft", 1000).unwrap();
+        let s1 = db.start_server_session("native:minecraft", "mc:play.example.org", "play.example.org", "minecraft", None, g, 1100).unwrap();
+        db.end_server_session(s1, 1500, 60).unwrap();
+        let s2 = db.start_server_session("native:minecraft", "mc:other.example.net", "other.example.net", "minecraft", None, g, 1600).unwrap();
+        db.end_server_session(s2, 1900, 60).unwrap();
+        // Too short: dropped like any session.
+        let s3 = db.start_server_session("native:minecraft", "mc:x", "x", "minecraft", None, g, 1950).unwrap();
+        db.end_server_session(s3, 1960, 60).unwrap();
+        db.end_session(g, 2000, 60).unwrap();
+        assert_eq!(db.server_sessions().unwrap().len(), 2);
+        // Rejoining within the merge window finds the same row.
+        assert_eq!(db.recent_ended_server_session("mc:other.example.net", g, 1850).unwrap().map(|r| r.0), Some(s2));
+        // A resolved name applies to past and future sessions of that server.
+        db.set_server_name("mc:play.example.org", "Example Network", 1).unwrap();
+        let l: String = db.conn.query_row("SELECT label FROM server_sessions WHERE id = ?1", [s1], |r| r.get(0)).unwrap();
+        assert_eq!(l, "Example Network");
+        // Telemetry of server sessions survives orphan pruning while the row exists.
+        db.conn.execute("INSERT INTO session_perf(session_id, updated_at, sample_count) VALUES (?1, 0, 1)", [format!("s{s1}")]).unwrap();
+        crate::telemetry::prune_orphans(&db).unwrap();
+        let n: i64 = db.conn.query_row("SELECT COUNT(*) FROM session_perf", [], |r| r.get(0)).unwrap();
+        assert_eq!(n, 1);
+
+        // Splitting the game at 1300 splits the server that spans it and moves the later one.
+        let new = db.split_session(&format!("a{g}"), 1300).unwrap();
+        let new_id: i64 = new[1..].parse().unwrap();
+        let rows = db.server_sessions().unwrap();
+        let under = |p: i64| rows.iter().filter(|r| r.parent_session_id == Some(p)).map(|r| (r.started_at, r.ended_at.unwrap())).collect::<Vec<_>>();
+        assert_eq!(under(g), vec![(1100, 1300)]);
+        let mut later = under(new_id);
+        later.sort();
+        assert_eq!(later, vec![(1300, 1500), (1600, 1900)]);
+        // Deleting a game session deletes its server sessions.
+        db.delete_session(&new).unwrap();
+        assert_eq!(db.server_sessions().unwrap().len(), 1);
+
+        // A game session dropped as too short takes its servers along.
+        let g2 = db.start_session("native:minecraft", 5000).unwrap();
+        let k = db.start_server_session("native:minecraft", "mc:y", "y", "minecraft", None, g2, 5001).unwrap();
+        db.end_server_session(k, 5030, 0).unwrap();
+        db.end_session(g2, 5030, 60).unwrap();
+        assert!(db.server_sessions().unwrap().iter().all(|r| r.id != k));
     }
 }

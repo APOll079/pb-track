@@ -37,6 +37,8 @@
   --series-sysram: #5ec8c8;
   --c-epic: #d6d9e0;
   --c-gog: #b57bff;
+  --c-modrinth: #1bd96a;
+  --c-prism: #8ea6ff;
   --r-sm: 8px;
   --r: 12px;
   --r-lg: 16px;
@@ -164,6 +166,8 @@ kbd {
 .pill[data-l="steam"] { --pc: var(--c-steam); }
 .pill[data-l="epic"] { --pc: var(--c-epic); }
 .pill[data-l="gog"] { --pc: var(--c-gog); }
+.pill[data-l="modrinth"] { --pc: var(--c-modrinth); }
+.pill[data-l="prism"] { --pc: var(--c-prism); }
 .tag { font-size: 11px; color: var(--muted); padding: 1px 6px; border-radius: 5px; background: var(--raised); border: 1px solid var(--line); }
 
 .seg { display: inline-flex; padding: 3px; gap: 2px; border-radius: 10px; background: var(--surface); border: 1px solid var(--line); }
@@ -512,3 +516,15 @@ input[type="date"].field { color-scheme: dark; }
 .tag.env { font-family: ui-monospace, "JetBrains Mono", monospace; font-size: 10.5px; }
 .perf-env { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; margin-bottom: 10px; font-size: 12px; }
 .gperf .hwtbl { max-width: 760px; }
+
+/* ---------- v5: servers ---------- */
+.srv-now { display: flex; align-items: baseline; gap: 8px; margin-top: 8px; font-size: 13px; min-width: 0; }
+.srv-now .lbl, .perf-srv .lbl { font-size: 10.5px; letter-spacing: .08em; text-transform: uppercase; color: var(--muted); }
+.srv-now b { font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 46ch; }
+.srv-chips, .perf-srv { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; margin-top: 5px; font-size: 12px; }
+.perf-srv { margin: 0 0 10px; }
+.srv-chip { padding: 1px 7px; border-radius: 6px; background: var(--raised); border: 1px solid var(--line); color: var(--text); white-space: nowrap; max-width: 36ch; overflow: hidden; text-overflow: ellipsis; }
+.srv-chip.live { border-color: color-mix(in srgb, var(--good) 45%, transparent); }
+.srvtbl .share { width: 90px; height: 6px; border-radius: 4px; background: var(--raised-2); display: inline-block; overflow: hidden; vertical-align: middle; }
+.srvtbl .share i { display: block; height: 100%; background: var(--accent); border-radius: 4px; }
+.srv-name { font-weight: 560; overflow-wrap: anywhere; }

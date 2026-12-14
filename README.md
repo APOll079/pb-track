@@ -6,6 +6,8 @@ A lightweight playtime tracker for Linux, written in Rust. It runs as a systemd 
 - **Games from any launcher:** Steam (native and Proton), Wine/Proton, Epic (EGL inside a Wine prefix, Heroic, Legendary), GOG via Heroic, Lutris, Flatpak, and native Linux games. Each source can be switched off in Settings. Steam is off by default.
 - **One game, not its launcher.** Bootstrappers and anti-cheat or crash stubs (`FortniteLauncher.exe`, `FortniteBootstrapper.exe`, `*_EAC.exe`, `*_EAC_EOS.exe`, `*_BE.exe`, `CrashReportClient.exe`, `UnityCrashHandler*.exe`) are never treated as the game, and are never sampled while the real binary runs. Sessions recorded against a stub by earlier versions are moved to the real game on upgrade, keeping all playtime.
 - **Telemetry** while you play: live and session FPS (average, median, p99 "high", 1% and 0.1% lows), frame time, CPU and GPU load, clocks, temperatures and power, game RAM, system RAM and VRAM. MangoHud's log comes first. Without it, values come from `/proc`, hwmon, RAPL, amdgpu sysfs, or NVML, which is loaded at runtime. Each session is tagged with the GPU driver, kernel and Proton/Wine runtime, so a game's page can compare performance across driver or Proton updates.
+- **Minecraft** from any launcher: a Java process running a Minecraft client (vanilla, Fabric, Quilt, Forge/NeoForge) is tracked as one game, tagged with Modrinth or Prism Launcher when it was started by them. Helper JVMs (Crash Assistant, Prism's Java check) and dedicated servers are ignored. Only the program name is stored: Minecraft launchers pass your access token on the command line, so arguments are never stored, logged or printed.
+- **Servers and matches:** time on each multiplayer server is tracked alongside the game's session, with its own FPS. See [Servers](#servers).
 - **Store playtime import:** playtime that Heroic (`timestamp.json`) and Lutris (`pga.db`) recorded before pb-track ran is added as a baseline, never counted twice.
 - Everything is local: no accounts, no CDN, and the dashboard only answers on loopback.
 
@@ -87,6 +89,28 @@ Then start games with `mangohud %command%` (Steam), or enable MangoHud in Heroic
 - **After the session:** once a log has been quiet for a minute it is read in full and stored with its session. The 1% and 0.1% lows come from MangoHud's `_summary.csv`. A summary low under the loading floor is a loading-screen artefact, so it is replaced by the low computed from the filtered frames.
 - **Cleanup** is off by default. When on, a CSV is deleted only when all of these hold: its session is stored in the database, the file has not changed since it was stored, and it is older than the retention period (at least 24 hours). Logs that never matched a session are never deleted.
 
+Minecraft runs as `java`, so its logs are named `java_*.csv`. They are matched to the Minecraft session that was running when they were written. When a session has server sessions, each server also gets the FPS of its own slice of the log.
+
+## Servers
+
+While a game runs, pb-track looks for the server you are on and records it as a server session under the game session. The game session stays one continuous session across menus and server hops. Server time is a breakdown and never counts toward totals.
+
+- **Minecraft:** read from the instance's `logs/latest.log` (`Connecting to <host>, <port>`). A server ends on disconnect, on `Stopping!`, or when you open a singleplayer world. Simple Voice Chat lines are ignored. The port is shown only when it is not 25565.
+- **Source and GoldSrc games** (TF2, CS, HL2 mods…): start them with `-condebug` so they write `console.log`. pb-track reads `Connected to <ip>:<port>` and `Map: <map>` from it. A `+connect <ip>` launch option is also used as a hint.
+- **Other games:** from the game's own UDP/TCP connections (`/proc/<pid>/net`, filtered to the game's sockets). Loopback, LAN broadcast, multicast, DNS (53), HTTP/HTTPS (80/443) and a few other service ports are ignored. A connection must stay up for `min_secs` (default 20) before it counts. Games that only use unconnected UDP sockets are not seen this way.
+- **Names:** addresses are named by reverse DNS, and Steam games also by a Source query (A2S_INFO) to the server you are on. Set `resolve_names = false` to turn this off.
+- **Opt out** per game with the *Track servers* toggle on its page, or turn tracking off entirely in Settings → Servers & matches. Roblox keeps its own per-experience tracking.
+
+```toml
+[servers]
+track_servers = true
+socket_detection = true
+min_secs = 20
+resolve_names = true
+ignore = []        # game keys, e.g. "native:minecraft"
+ignore_ports = []  # extra ports to ignore
+```
+
 ## FPS sources
 
 FPS is never estimated. Without a source it is stored as `NULL` and shown as `—`. Sources are tried in this order:
@@ -124,8 +148,8 @@ The dashboard follows Pywal / Pywalfox. It reads `$XDG_CACHE_HOME/wal/colors.jso
 
 The API serves JSON on loopback. Requests that change data must send the `X-PB-Track: 1` header.
 
-- **Read:** `GET /api/live`, `/api/theme`, `/api/summary`, `/api/games`, `/api/games/:id`, `/api/games/:id/perf` (lifetime stats, groups by driver/runtime, and the baseline-vs-recent `delta`), `/api/sessions`, `/api/sessions/:id/telemetry`, `/api/insights`, `/api/settings`, `/api/settings/status`, `/api/settings/export`, `/api/export.json`, `/api/export.csv`, `/media/:file`
-- **Write:** `POST /api/live/fps`, `/api/games/alias`, `/api/games/ignore`, `/api/games/merge`, `/api/games/:id/media`, `/api/sessions/:id/split`, `DELETE /api/sessions/:id`
+- **Read:** `GET /api/live`, `/api/theme`, `/api/summary`, `/api/games`, `/api/games/:id`, `/api/games/:id/perf` (lifetime stats, groups by driver/runtime, and the baseline-vs-recent `delta`). `/api/sessions`, `/api/sessions/:id/telemetry`, `/api/insights`, `/api/settings`, `/api/settings/status`, `/api/settings/export`, `/api/export.json`, `/api/export.csv`, `/media/:file`. Game detail includes `servers`, and sessions, session telemetry and the JSON export include their server sessions.
+- **Write:** `POST /api/live/fps`, `/api/games/alias`, `/api/games/ignore`, `/api/games/merge`, `/api/games/servers` (`{"id": …, "track": false}`), `/api/games/:id/media`, `/api/sessions/:id/split`, `DELETE /api/sessions/:id`
 - **Settings:** `PATCH` (or `POST`) `/api/settings` with a partial object, for example `{"polling": {"poll_interval_ms": 500}, "metrics": {"vram": false}}`. It is all-or-nothing: if any value is invalid, nothing is saved and the error says why. Also `POST /api/settings/reset`, `/api/settings/mangohud/apply`, `/api/settings/mangohud/ingest` and `/api/settings/stores/import`.
 
 ## License

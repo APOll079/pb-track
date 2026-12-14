@@ -28,6 +28,16 @@ pub struct LiveState {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LiveServer {
+    pub key: String,
+    pub label: String,
+    pub kind: String,
+    pub started_at: i64,
+    #[serde(default)]
+    pub avg_fps: Option<f64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct LiveGame {
     pub key: String,
     pub name: String,
@@ -45,6 +55,9 @@ pub struct LiveGame {
     pub runtime: Option<String>,
     #[serde(default)]
     pub pids: Vec<u32>,
+    /// The server / match this game is on right now, when known.
+    #[serde(default)]
+    pub server: Option<LiveServer>,
 }
 
 /// The latest telemetry sample of a running game.

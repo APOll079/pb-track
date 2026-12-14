@@ -402,7 +402,7 @@ pub fn doctor() -> Result<()> {
             d.raw_name,
             d.kind.as_str(),
             verdict,
-            d.exe_path
+            procscan::redact(&d.exe_path)
         );
     }
     Ok(())

@@ -44,6 +44,10 @@ const FIELDS: &[(&str, &str, &str, &str, Ty)] = &[
     ("mangohud", "auto_cleanup", "mangohud", "auto_cleanup", Ty::Bool),
     ("mangohud", "retention_hours", "mangohud", "retention_hours", Ty::Int(24, 24 * 365)),
     ("mangohud", "auto_fetch_art", "ui", "auto_fetch_art", Ty::Bool),
+    ("servers", "track_servers", "servers", "track_servers", Ty::Bool),
+    ("servers", "socket_detection", "servers", "socket_detection", Ty::Bool),
+    ("servers", "min_secs", "servers", "min_secs", Ty::Int(5, 600)),
+    ("servers", "resolve_names", "servers", "resolve_names", Ty::Bool),
 ];
 
 /// The settings the dashboard shows, from an already loaded config.
@@ -81,6 +85,13 @@ pub fn view(cfg: &Config) -> Value {
             "auto_cleanup": m.auto_cleanup,
             "retention_hours": m.retention_hours,
             "auto_fetch_art": cfg.ui.auto_fetch_art,
+        },
+        "servers": {
+            "track_servers": cfg.servers.track_servers,
+            "socket_detection": cfg.servers.socket_detection,
+            "min_secs": cfg.servers.min_secs,
+            "resolve_names": cfg.servers.resolve_names,
+            "ignore": cfg.servers.ignore,
         },
         "choices": { "poll_interval_ms": POLL_CHOICES },
         "config_path": config_path().display().to_string(),
@@ -233,6 +244,14 @@ pub fn reset() -> Result<std::path::PathBuf> {
     for t in ["aliases", "web", "sober", "theme", "backup"] {
         if let Some(tab) = olddoc.get(t).and_then(|i| i.as_table()) {
             doc.as_table_mut().insert(t, toml_edit::Item::Table(tab.clone()));
+        }
+    }
+    // Per-game opt-outs are choices about games, not settings: keep them.
+    if let (Some(old), Some(new)) = (olddoc.get("servers").and_then(|i| i.as_table()), doc.get_mut("servers").and_then(|i| i.as_table_mut())) {
+        for k in ["ignore", "ignore_ports"] {
+            if let Some(v) = old.get(k) {
+                new.insert(k, v.clone());
+            }
         }
     }
     let new = doc.to_string();

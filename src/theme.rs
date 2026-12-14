@@ -126,6 +126,8 @@ pub fn default_vars() -> BTreeMap<String, String> {
         ("--series-sysram", "#5ec8c8"),
         ("--c-epic", "#d6d9e0"),
         ("--c-gog", "#b57bff"),
+        ("--c-modrinth", "#1bd96a"),
+        ("--c-prism", "#8ea6ff"),
         ("--c-roblox", "#f2546b"),
         ("--c-ea", "#ff8a3d"),
         ("--c-ubisoft", "#4c8dff"),
@@ -209,6 +211,8 @@ pub fn from_wal_json(text: &str) -> Result<(BTreeMap<String, String>, Option<Str
     set("--series-sysram", pick(6).mix(&fg, 0.3).hex());
     set("--c-epic", fg.mix(&bg, 0.15).hex());
     set("--c-gog", pick(5).mix(&fg, 0.25).hex());
+    set("--c-modrinth", pick(2).mix(&fg, 0.15).hex());
+    set("--c-prism", pick(4).mix(&fg, 0.25).hex());
     set("--c-roblox", pick(1).hex());
     set("--c-ea", pick(3).hex());
     set("--c-ubisoft", pick(4).hex());

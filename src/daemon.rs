@@ -24,10 +24,11 @@ use tokio::sync::mpsc;
 use crate::config::{config_path, Config};
 use crate::db::Db;
 use crate::mango;
-use crate::procscan::{Detected, Kind, Scanner};
+use crate::procscan::{Detected, Kind, Scanner, MINECRAFT_KEY};
 use crate::roblox_api;
+use crate::servers::{self, LogFollow, ServerInfo, SocketTracker, SrcState};
 use crate::sober::{LogEvent, LogTail};
-use crate::state::{LiveExperience, LiveGame, LivePerf, LiveState};
+use crate::state::{LiveExperience, LiveGame, LivePerf, LiveServer, LiveState};
 use crate::telemetry::{self, Group, Sampler, Track};
 use crate::util::now;
 
@@ -37,6 +38,12 @@ const FLUSH_EVERY: i64 = 30;
 const GRACE_MS: u64 = 3000;
 /// Merges (Manage → merge) are re-read this often.
 const MERGES_EVERY: i64 = 10;
+/// Servers are probed this often (log tails, sockets).
+const SERVER_PROBE_MS: u64 = 2000;
+/// A server's connection may vanish this long before the server session ends.
+const SERVER_GRACE: i64 = 15;
+/// Look for a Source game's console.log this often until one turns up.
+const CONSOLE_SEARCH_EVERY: i64 = 30;
 /// Retry failed Roblox name lookups after this many seconds.
 const RESOLVE_RETRY: i64 = 600;
 /// Wall clock running this much ahead of the monotonic clock means a suspend.
@@ -59,6 +66,32 @@ struct Active {
     source: String,
     runtime: Option<String>,
     title: Option<String>,
+    /// argv[0] or the game binary's path (never arguments).
+    exe_path: String,
+    /// `+connect` launch argument, if any.
+    connect: Option<String>,
+}
+
+/// The server / match a running game is on: its own session, next to the game's
+/// session (which keeps running across menus, singleplayer and server hops).
+struct Companion {
+    id: i64,
+    server_key: String,
+    info: ServerInfo,
+    started_at: i64,
+    last_seen: i64,
+}
+
+/// How one running game's server is found, kept between probes.
+#[derive(Default)]
+struct ServerWatch {
+    mc_log: LogFollow,
+    mc_cur: Option<ServerInfo>,
+    console: Option<std::path::PathBuf>,
+    console_checked: i64,
+    console_log: LogFollow,
+    src: SrcState,
+    sockets: SocketTracker,
 }
 
 /// Every detection of one canonical game this tick.
@@ -74,6 +107,7 @@ struct Canon {
     exe_path: String,
     pids: Vec<u32>,
     stems: Vec<String>,
+    connect: Option<String>,
 }
 
 struct Experience {
@@ -126,6 +160,13 @@ struct Daemon {
     state_dirty: bool,
     /// Env tags written per session id: 1 = system, 2 = with MangoHud's header.
     env_stage: HashMap<String, u8>,
+    /// Current server per active game key.
+    companions: HashMap<String, Companion>,
+    watches: HashMap<String, ServerWatch>,
+    last_server_probe: Instant,
+    name_tx: mpsc::UnboundedSender<(String, Option<String>)>,
+    /// Server keys whose name is being (or was, this run) looked up.
+    names_asked: HashSet<String>,
 }
 
 fn mtime(p: &std::path::Path) -> Option<std::time::SystemTime> {
@@ -231,6 +272,7 @@ impl Daemon {
                     c.exe_path = d.exe_path.clone();
                 }
                 c.runtime = c.runtime.take().or(d.runtime.clone());
+                c.connect = c.connect.take().or(d.connect.clone());
                 continue;
             }
             let (raw_name, title) = if canon == d.key {
@@ -261,6 +303,7 @@ impl Daemon {
                 exe_path: d.exe_path.clone(),
                 pids: d.pids.clone(),
                 stems,
+                connect: d.connect.clone(),
             });
         }
         out
@@ -291,6 +334,9 @@ impl Daemon {
                 if a.runtime.is_none() {
                     a.runtime = c.runtime.clone();
                 }
+                if a.connect.is_none() {
+                    a.connect = c.connect.clone();
+                }
                 continue;
             }
             self.start_game(c, now);
@@ -311,6 +357,10 @@ impl Daemon {
         }
         for key in ended {
             self.end_game(&key, None);
+        }
+        if self.last_server_probe.elapsed() >= Duration::from_millis(SERVER_PROBE_MS) {
+            self.last_server_probe = Instant::now();
+            self.probe_servers(now);
         }
 
         // The Roblox experience follows the Sober process.
@@ -386,6 +436,8 @@ impl Daemon {
             a.source = c.source.to_string();
             a.runtime = c.runtime.clone();
             a.title = c.title.clone();
+            a.exe_path = c.exe_path.clone();
+            a.connect = c.connect.clone();
         }
         self.state_dirty = true;
     }
@@ -422,11 +474,19 @@ impl Daemon {
                 source: String::new(),
                 runtime: None,
                 title: None,
+                exe_path: String::new(),
+                connect: None,
             },
         );
     }
 
     fn end_game(&mut self, key: &str, at: Option<i64>) {
+        if let Some(a) = self.active.get(key) {
+            // The server session ends with (never after) its game.
+            let end = at.unwrap_or(a.last_seen);
+            self.end_companion(key, Some(end));
+        }
+        self.watches.remove(key);
         if let Some(a) = self.active.remove(key) {
             self.state_dirty = true;
             let end = at.unwrap_or(a.last_seen);
@@ -459,6 +519,174 @@ impl Daemon {
                 e.name.as_deref().unwrap_or(&format!("place {}", e.place_id)),
                 crate::util::fmt_duration(end - e.started_at)
             );
+        }
+    }
+
+    /// Find the server each running game is on, and open / close its server session.
+    fn probe_servers(&mut self, now: i64) {
+        let mut keys: Vec<String> = self.active.keys().cloned().collect();
+        keys.sort();
+        for key in keys {
+            let a = &self.active[&key];
+            if a.kind == Kind::Roblox || !self.cfg.servers_for(&key, &a.raw_name) {
+                self.end_companion(&key, None);
+                self.watches.remove(&key);
+                continue;
+            }
+            let pids: Vec<u32> = a.pids.iter().copied().filter(|p| !self.scanner.stub_pids.contains(p)).collect();
+            let exe = a.exe_path.clone();
+            let connect = a.connect.clone();
+            let started_at = a.started_at;
+            // A daemon that started after the game reads Source console logs from
+            // their start, to recover where the game already is.
+            let replay_console = self.started_at > started_at;
+            let w = self.watches.entry(key.clone()).or_default();
+            let found: Option<ServerInfo> = if key == MINECRAFT_KEY {
+                // logs/latest.log is new for every launch, so it is read from its start.
+                if let Some(p) = pids.iter().find_map(|p| servers::mc_log_path(*p)) {
+                    if let Some(text) = w.mc_log.read(&p, true) {
+                        servers::mc_apply(&mut w.mc_cur, &text);
+                    }
+                }
+                w.mc_cur.clone()
+            } else {
+                let steam_dir = exe.replace('\\', "/").to_ascii_lowercase().contains("/steamapps/common/");
+                if steam_dir && w.console.is_none() && now - w.console_checked >= CONSOLE_SEARCH_EVERY {
+                    w.console_checked = now;
+                    w.console = servers::find_console_log(&exe, started_at - 60);
+                }
+                if let Some(p) = w.console.clone() {
+                    if let Some(text) = w.console_log.read(&p, replay_console) {
+                        w.src.apply(&text);
+                    }
+                }
+                let mut f = w.src.server();
+                if f.is_none() && w.console.is_none() && self.cfg.servers.socket_detection {
+                    let eps = servers::game_endpoints(&pids, &self.cfg.servers.ignore_ports);
+                    f = w.sockets.update(now, &eps, self.cfg.servers.min_secs, SERVER_GRACE).map(servers::socket_server);
+                }
+                // `+connect` names the server while the game is still connecting,
+                // before the console or a sustained socket can confirm it.
+                let hint_window = self.cfg.servers.min_secs + 30;
+                if f.is_none() && w.src.addr.is_none() && now - started_at <= hint_window {
+                    f = connect.as_deref().and_then(|h| SrcState { addr: Some(h.to_string()), map: None }.server());
+                }
+                f
+            };
+            self.reconcile_companion(&key, found, now);
+        }
+    }
+
+    fn server_key(game: &str, info: &ServerInfo) -> String {
+        if game == MINECRAFT_KEY {
+            format!("mc:{}", info.id)
+        } else {
+            format!("srv:{game}:{}", info.id)
+        }
+    }
+
+    fn reconcile_companion(&mut self, key: &str, found: Option<ServerInfo>, now: i64) {
+        let same = match (self.companions.get(key), &found) {
+            (Some(c), Some(f)) => c.info.id == f.id,
+            (None, None) => true,
+            _ => false,
+        };
+        if same {
+            if let (Some(c), Some(f)) = (self.companions.get_mut(key), found) {
+                c.last_seen = now;
+                if c.info.label != f.label && c.info.kind == "source" {
+                    // Same server, new map: keep the session, refresh the label
+                    // (unless a looked-up server name already replaced it).
+                    if !matches!(self.db.server_name(&c.server_key), Ok(Some(_))) {
+                        log_err(self.db.set_server_session_label(c.id, &f.label), "update server label");
+                    }
+                    c.info.label = f.label;
+                    self.state_dirty = true;
+                }
+            }
+            return;
+        }
+        // Left the server, or moved to another one.
+        let left_at = self.companions.get(key).map(|c| c.last_seen.max(c.started_at));
+        self.end_companion(key, left_at);
+        if let Some(info) = found {
+            self.start_companion(key, info, now);
+        }
+    }
+
+    fn start_companion(&mut self, key: &str, info: ServerInfo, now: i64) {
+        let Some(a) = self.active.get(key) else { return };
+        let parent = a.session_id;
+        let game = self.cfg.display_name_t(key, &a.raw_name, a.title.as_deref());
+        let steam = a.kind == Kind::Steam || a.launcher == "steam";
+        let server_key = Self::server_key(key, &info);
+        let since = self.merge_since(now);
+        let (id, started_at) = match self.db.recent_ended_server_session(&server_key, parent, since) {
+            Ok(Some((id, s0))) if self.cfg.hop_merge_secs > 0 => {
+                log_err(self.db.reopen_server_session(id, now), "reopen server session");
+                (id, s0)
+            }
+            _ => {
+                let addr = info.addr.map(|a| a.to_string());
+                match log_err(
+                    self.db.start_server_session(key, &server_key, &info.label, info.kind, addr.as_deref(), parent, now),
+                    "start server session",
+                ) {
+                    Some(id) => (id, now),
+                    None => return,
+                }
+            }
+        };
+        eprintln!("pb-track: {game} — {} (server)", info.label);
+        let mut info = info;
+        if let Ok(Some(name)) = self.db.server_name(&server_key) {
+            info.label = name;
+        } else {
+            self.request_server_name(&server_key, &info, steam);
+        }
+        self.companions.insert(key.to_string(), Companion { id, server_key, info, started_at, last_seen: now });
+        self.state_dirty = true;
+    }
+
+    fn end_companion(&mut self, key: &str, at: Option<i64>) {
+        if let Some(c) = self.companions.remove(key) {
+            self.state_dirty = true;
+            let end = at.unwrap_or(c.last_seen).max(c.started_at);
+            let sid = format!("s{}", c.id);
+            self.finish_track(&sid);
+            log_err(self.db.end_server_session(c.id, end, self.cfg.min_session_secs), "end server session");
+            self.drop_track_if_gone(&sid);
+            self.env_stage.remove(&sid);
+            eprintln!("pb-track: left server {} after {}", c.info.label, crate::util::fmt_duration(end - c.started_at));
+        }
+    }
+
+    /// Look up a nicer name for a server off the daemon's thread: Steam's
+    /// A2S_INFO for Steam games, then reverse DNS for a bare IP address.
+    fn request_server_name(&mut self, server_key: &str, info: &ServerInfo, steam: bool) {
+        if !self.cfg.servers.resolve_names || !self.names_asked.insert(server_key.to_string()) {
+            return;
+        }
+        let Some(addr) = info.addr else { return };
+        let try_a2s = steam && info.kind != "minecraft";
+        let tx = self.name_tx.clone();
+        let k = server_key.to_string();
+        tokio::task::spawn_blocking(move || {
+            let name = (if try_a2s { servers::a2s_name(addr) } else { None }).or_else(|| servers::reverse_dns(addr.ip()));
+            let _ = tx.send((k, name));
+        });
+    }
+
+    fn on_server_name(&mut self, server_key: String, name: Option<String>) {
+        let Some(name) = name else { return };
+        if log_err(self.db.set_server_name(&server_key, &name, now()), "store server name").is_none() {
+            return;
+        }
+        for c in self.companions.values_mut() {
+            if c.server_key == server_key {
+                c.info.label = name.clone();
+                self.state_dirty = true;
+            }
         }
     }
 
@@ -503,10 +731,20 @@ impl Daemon {
             let roblox = k == "roblox";
             if roblox {
                 names = vec!["roblox".into()];
-                stems = vec!["sober".into(), "roblox".into()];
+                stems = vec![];
                 if let Some(e) = &self.exp {
                     ids.push((format!("r{}", e.id), e.started_at));
                 }
+            }
+            // MangoHud names logs after the process (Minecraft: java_*.csv).
+            for x in mango::extra_stems(k) {
+                if !stems.iter().any(|y| y == x) {
+                    stems.push(x.to_string());
+                }
+            }
+            // The server session gets the same samples as its game.
+            if let Some(c) = self.companions.get(k) {
+                ids.push((format!("s{}", c.id), c.started_at));
             }
             groups.push(Group { pids: &a.pids, exclude: &self.scanner.stub_pids, stems, names, roblox, started_at: a.started_at });
             sids.push((k.clone(), ids, a.runtime.clone()));
@@ -739,6 +977,9 @@ impl Daemon {
         if let Some(e) = &self.exp {
             log_err(self.db.heartbeat_rsession(e.id, e.last_seen), "heartbeat roblox");
         }
+        for c in self.companions.values() {
+            log_err(self.db.heartbeat_server_session(c.id, c.last_seen), "heartbeat server");
+        }
         for t in self.tracks.values_mut() {
             log_err(t.flush(&self.db, false), "telemetry");
         }
@@ -761,6 +1002,13 @@ impl Daemon {
                 source: (!a.source.is_empty()).then(|| a.source.clone()),
                 runtime: a.runtime.clone(),
                 pids: a.pids.clone(),
+                server: self.companions.get(k).map(|c| LiveServer {
+                    key: c.server_key.clone(),
+                    label: c.info.label.clone(),
+                    kind: c.info.kind.to_string(),
+                    started_at: c.started_at,
+                    avg_fps: self.tracks.get(&format!("s{}", c.id)).and_then(|t| t.summary().avg_fps),
+                }),
             })
             .collect();
         games.sort_by_key(|g| g.started_at);
@@ -839,6 +1087,7 @@ pub async fn run() -> Result<()> {
 
     let (ntx, mut nrx) = mpsc::unbounded_channel();
     let (rtx, mut rrx) = mpsc::unbounded_channel::<Resolved>();
+    let (stx, mut srx) = mpsc::unbounded_channel::<(String, Option<String>)>();
     let tail = LogTail::new(cfg.sober_log_dirs(), ntx);
     let http = match roblox_api::client() {
         Ok(c) => Some(c),
@@ -881,6 +1130,12 @@ pub async fn run() -> Result<()> {
         last_state: Instant::now(),
         state_dirty: true,
         env_stage: HashMap::new(),
+        companions: HashMap::new(),
+        watches: HashMap::new(),
+        // First server probe on the first tick.
+        last_server_probe: Instant::now() - Duration::from_secs(10),
+        name_tx: stx,
+        names_asked: HashSet::new(),
     };
     eprintln!(
         "pb-track {} daemon started (poll {} ms, steam {}, hop merge {}s, tz {})",
@@ -951,6 +1206,7 @@ pub async fn run() -> Result<()> {
                 }
             }
             Some((place, r)) = rrx.recv() => d.on_resolved(place, r),
+            Some((key, name)) = srx.recv() => d.on_server_name(key, name),
             _ = sighup.recv() => { d.cfg_mtime = None; d.tick(); }
             _ = sigterm.recv() => break,
             _ = sigint.recv() => break,

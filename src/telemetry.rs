@@ -327,6 +327,7 @@ pub fn delete(db: &Db, sid: &str) -> Result<()> {
     db.conn.execute("DELETE FROM telemetry WHERE session_id = ?1", [sid])?;
     db.conn.execute("DELETE FROM session_perf WHERE session_id = ?1", [sid])?;
     db.conn.execute("DELETE FROM session_env WHERE session_id = ?1", [sid])?;
+    db.conn.execute("DELETE FROM mango_slices WHERE session_id = ?1", [sid])?;
     Ok(())
 }
 
@@ -338,7 +339,8 @@ pub fn prune_orphans(db: &Db) -> Result<usize> {
             &format!(
                 "DELETE FROM {t} WHERE
                    (substr(session_id, 1, 1) = 'a' AND CAST(substr(session_id, 2) AS INTEGER) NOT IN (SELECT id FROM sessions))
-                OR (substr(session_id, 1, 1) = 'r' AND CAST(substr(session_id, 2) AS INTEGER) NOT IN (SELECT id FROM roblox_sessions))"
+                OR (substr(session_id, 1, 1) = 'r' AND CAST(substr(session_id, 2) AS INTEGER) NOT IN (SELECT id FROM roblox_sessions))
+                OR (substr(session_id, 1, 1) = 's' AND CAST(substr(session_id, 2) AS INTEGER) NOT IN (SELECT id FROM server_sessions))"
             ),
             [],
         )?;

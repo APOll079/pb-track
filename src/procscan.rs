@@ -61,6 +61,8 @@ pub struct Detected {
     pub stub: bool,
     /// Found only through a launcher's environment (no explicit config).
     pub auto_native: bool,
+    /// Server address from a `+connect <addr>` launch argument (Source games).
+    pub connect: Option<String>,
 }
 
 impl Default for Detected {
@@ -82,6 +84,7 @@ impl Default for Detected {
             group: None,
             stub: false,
             auto_native: false,
+            connect: None,
         }
     }
 }
@@ -276,6 +279,25 @@ fn is_windows_system_path(norm: &str) -> bool {
 }
 
 /// Steam library game directory name from a path containing ".../steamapps/common/<Dir>/...".
+/// Just the path out of an argument that mentions a Steam library, e.g.
+/// `--game=/x/steamapps/common/Foo/foo.bin` → `/x/steamapps/common/Foo/foo.bin`.
+/// Never more of the argument than the path itself (arguments can hold secrets).
+fn steam_path_in_arg(arg: &str) -> String {
+    let lower = arg.to_ascii_lowercase();
+    let Some(i) = lower.find("/steamapps/common/") else { return String::new() };
+    const STOP: &[char] = &['"', '\'', '=', ';', '&', '|', '\n', '\t', '(', ')', '`', '$', '<', '>', ','];
+    let start = arg[..i].rfind(STOP).map(|j| j + 1).unwrap_or(0);
+    let end = arg[i..].find(STOP).map(|j| i + j).unwrap_or(arg.len());
+    // A path never continues past " -flag" / " +cmd".
+    let mut path = &arg[start..end];
+    for pat in [" -", " +"] {
+        if let Some(k) = path[i - start..].find(pat) {
+            path = &path[..i - start + k];
+        }
+    }
+    path.trim().to_string()
+}
+
 fn steam_common_dir(norm_lower: &str, original: &str) -> Option<String> {
     let marker = "/steamapps/common/";
     let i = norm_lower.find(marker)? + marker.len();
@@ -339,7 +361,15 @@ pub fn classify(pid: u32, cmdline: &[u8], cfg: &Config) -> Option<Detected> {
     let env = read_environ(pid);
     let anc = ancestor_args(pid);
     let names = ancestor_names_of(&anc);
-    let (launcher, runner) = detect_launcher(&d.exe_path, &env, &names);
+    // A Minecraft JVM runs inside its launcher's instance directory
+    // (…/PrismLauncher/instances/<name>/minecraft, …/ModrinthApp/profiles/<name>).
+    let hint_path = if d.key == MINECRAFT_KEY {
+        let cwd = std::fs::read_link(format!("/proc/{pid}/cwd")).map(|p| p.to_string_lossy().to_string()).unwrap_or_default();
+        format!("{} {cwd}", d.exe_path)
+    } else {
+        d.exe_path.clone()
+    };
+    let (launcher, runner) = detect_launcher(&hint_path, &env, &names);
     let steam_id = steam_app_id(&env, &anc);
     d.group = env_group(&env, steam_id, &args);
     d.runtime = detect_runtime(&env, &anc, d.kind);
@@ -351,6 +381,7 @@ pub fn classify(pid: u32, cmdline: &[u8], cfg: &Config) -> Option<Detected> {
             || env_val(&env, "HEROIC_APP_SOURCE").is_some_and(|v| v == "epic" || v == "legendary")
             || d.exe_path.replace('\\', "/").to_ascii_lowercase().contains("/epic games/"));
     let gog = env_val(&env, "HEROIC_APP_SOURCE").is_some_and(|v| v == "gog");
+    d.connect = connect_arg(&args);
     match d.kind {
         Kind::Roblox => {}
         Kind::Steam => {
@@ -374,7 +405,7 @@ pub fn classify(pid: u32, cmdline: &[u8], cfg: &Config) -> Option<Detected> {
                 "epic"
             } else if gog {
                 "gog"
-            } else if d.kind == Kind::Wine {
+            } else if d.kind == Kind::Wine || matches!(launcher, "modrinth" | "prism") {
                 launcher
             } else {
                 "native"
@@ -584,7 +615,13 @@ pub fn detect_launcher(exe: &str, env: &[(String, String)], ancestors: &[String]
     let hay = format!("{path} {prefix}");
     let any = |toks: &[&str]| toks.iter().any(|t| hay.contains(t));
 
-    let launcher = if has(EA_NAMES) || any(&["/ea games/", "/electronic arts/", "/origin games/", "ea-app", "ea_app", "eaapp", "/ea app", "electronic-arts"]) {
+    let key = |k: &str| env.iter().any(|(ek, _)| ek == k || ek.starts_with(k));
+    let anc = |n: &str| ancestors.iter().any(|a| a.contains(n));
+    let launcher = if any(&["modrinthapp", "com.modrinth.", "/theseus/"]) || anc("modrinth") || anc("theseus") {
+        "modrinth"
+    } else if any(&["prismlauncher"]) || anc("prismlauncher") {
+        "prism"
+    } else if has(EA_NAMES) || any(&["/ea games/", "/electronic arts/", "/origin games/", "ea-app", "ea_app", "eaapp", "/ea app", "electronic-arts"]) {
         "ea"
     } else if has(UBI_NAMES) || any(&["/ubisoft/", "ubisoft-connect", "ubisoft_connect", "ubisoftconnect", "uplay"]) {
         "ubisoft"
@@ -594,8 +631,6 @@ pub fn detect_launcher(exe: &str, env: &[(String, String)], ancestors: &[String]
         "wine"
     };
 
-    let key = |k: &str| env.iter().any(|(ek, _)| ek == k || ek.starts_with(k));
-    let anc = |n: &str| ancestors.iter().any(|a| a.contains(n));
     let runner = if key("LUTRIS_") || anc("lutris") {
         Some("lutris")
     } else if key("HEROIC") || anc("heroic") {
@@ -641,6 +676,21 @@ fn classify_inner(pid: u32, cmdline: &[u8], cfg: &Config) -> Option<Detected> {
         });
     }
 
+    // --- Minecraft: Java Edition, from any launcher ---
+    // One key for the game JVM, so playtime stays continuous across menus,
+    // singleplayer and server hops. Only argv[0] is kept: launchers put the
+    // account's access token in the arguments.
+    if (base0_l == "java" || base0_l == "javaw") && is_minecraft_jvm(&args) {
+        return Some(Detected {
+            key: MINECRAFT_KEY.into(),
+            raw_name: "Minecraft".into(),
+            kind: Kind::Native,
+            exe_path: argv0.clone(),
+            pid,
+            ..Default::default()
+        });
+    }
+
     // --- Windows games under Wine / Proton ---
     if let Some(exe) = wine_exe(&args) {
         let norm = exe.replace('\\', "/").to_ascii_lowercase();
@@ -674,15 +724,19 @@ fn classify_inner(pid: u32, cmdline: &[u8], cfg: &Config) -> Option<Detected> {
     }
 
     // --- Native games from a Steam library (filtered by the Steam source toggle) ---
+    // Shells, editors and file tools only count when they *are* the game
+    // (argv[0] inside the library): `vim …/steamapps/common/Foo/cfg.txt` is not Foo.
+    let tb = base0_l.trim_start_matches('-');
+    let tool = NOT_GAMES.contains(&tb) || ARG_TOOLS.contains(&tb);
     if base0_l != "steam" && base0_l != "steamwebhelper" && base0_l != "reaper" {
-        for a in &args {
+        for a in args.iter().take(if tool { 1 } else { args.len() }) {
             let norm = a.replace('\\', "/");
             if let Some(dir) = steam_common_dir(&norm.to_ascii_lowercase(), &norm) {
                 return Some(Detected {
                     key: format!("steam:{}", dir.to_lowercase()),
                     raw_name: dir,
                     kind: Kind::Steam,
-                    exe_path: a.clone(),
+                    exe_path: steam_path_in_arg(&norm),
                     is_steam: true,
                     pid,
                     ..Default::default()
@@ -715,6 +769,64 @@ fn classify_inner(pid: u32, cmdline: &[u8], cfg: &Config) -> Option<Detected> {
     // --- Native binaries started by Lutris / Heroic (their environment says so) ---
     auto_native(pid, &args)
 }
+
+pub const MINECRAFT_KEY: &str = "native:minecraft";
+
+/// Main classes / JVM flags that only a Minecraft client's JVM carries.
+const MC_CLIENT_MARKERS: &[&str] = &[
+    "net.minecraft.client.main.Main",
+    "net.fabricmc.loader.impl.launch.knot.KnotClient",
+    "org.quiltmc.loader.impl.launch.knot.KnotClient",
+    "cpw.mods.bootstraplauncher.BootstrapLauncher",
+];
+/// Helper JVMs that mods and launchers start next to the game.
+const MC_HELPER_MARKERS: &[&str] = &["dev.kostromdan.mods.crash_assistant", "org.prismlauncher.JavaCheck", "JavaCheck.jar"];
+
+/// A Minecraft client JVM (not a dedicated server, not a helper JVM).
+pub fn is_minecraft_jvm(args: &[String]) -> bool {
+    if args.iter().any(|a| MC_HELPER_MARKERS.iter().any(|m| a.contains(m))) {
+        return false;
+    }
+    // Dedicated servers: vanilla/Fabric/Quilt server mains, Forge/NeoForge server targets.
+    let server = args.iter().enumerate().any(|(i, a)| {
+        a == "net.minecraft.server.Main"
+            || a.ends_with("KnotServer")
+            || a == "nogui"
+            || a == "--nogui"
+            || (a == "--launchTarget" && args.get(i + 1).is_some_and(|t| t.to_ascii_lowercase().contains("server")))
+    });
+    if server {
+        return false;
+    }
+    args.iter().skip(1).any(|a| {
+        a.starts_with("-Dminecraft.") || MC_CLIENT_MARKERS.contains(&a.as_str()) || a.starts_with("net.minecraft.client.")
+    })
+}
+
+/// `+connect host:port` from a Source game's arguments (steam://connect launches).
+fn connect_arg(args: &[String]) -> Option<String> {
+    let i = args.iter().position(|a| a == "+connect")?;
+    let v = args.get(i + 1)?.trim();
+    (!v.is_empty() && v.len() < 100 && !v.starts_with('+') && !v.starts_with('-')).then(|| v.to_string())
+}
+
+/// For printing: never show anything that looks like command-line arguments
+/// with credentials (some launchers pass `--accessToken` in argv).
+pub fn redact(path: &str) -> String {
+    let l = path.to_ascii_lowercase();
+    if l.contains("token") || l.contains("--uuid") || l.contains("--username") {
+        let cut = path.find(" -").unwrap_or(path.len()).min(path.find("--").unwrap_or(path.len()));
+        return format!("{} [arguments hidden]", path[..cut].trim_end());
+    }
+    path.to_string()
+}
+
+/// Programs that take paths as arguments without being the game.
+const ARG_TOOLS: &[&str] = &[
+    "vim", "nvim", "vi", "nano", "emacs", "code", "codium", "kate", "gedit", "less", "more", "tail", "head", "ls", "cp",
+    "mv", "rm", "rsync", "find", "du", "file", "stat", "touch", "mkdir", "chmod", "tar", "xdg-open", "dolphin", "nautilus",
+    "thunar", "nemo", "kdialog", "gio", "fd", "rg", "inotifywait",
+];
 
 /// Interpreters, wrappers and launcher plumbing that are never the game itself.
 const NOT_GAMES: &[&str] = &[
@@ -775,6 +887,71 @@ mod tests {
 
     fn c(args: &[&str]) -> Option<Detected> {
         classify(999_999_999, &cl(args), &Config::default())
+    }
+
+    #[test]
+    fn minecraft_jvms() {
+        let java = "/home/u/.local/share/ModrinthApp/meta/java_versions/zulu21/bin/java";
+        // Fabric (Modrinth passes the access token in argv).
+        let fabric = c(&[java, "-Xmx4G", "-Dminecraft.launcher.brand=modrinth", "-cp", "a.jar:b.jar",
+            "net.fabricmc.loader.impl.launch.knot.KnotClient", "--username", "Player", "--accessToken", "SECRET", "--version", "1.21.4"]).unwrap();
+        assert_eq!((fabric.key.as_str(), fabric.raw_name.as_str()), ("native:minecraft", "Minecraft"));
+        assert_eq!(fabric.exe_path, java, "only argv[0] is stored");
+        assert!(!format!("{fabric:?}").contains("SECRET"));
+        assert_eq!(fabric.launcher, "modrinth");
+        // NeoForge (BootstrapLauncher with a client launch target).
+        let neo = c(&["/usr/lib/jvm/java-21-openjdk/bin/java", "-p", "libs", "cpw.mods.bootstraplauncher.BootstrapLauncher",
+            "--launchTarget", "forgeclient", "--fml.neoForgeVersion", "21.1.77"]).unwrap();
+        assert_eq!(neo.key, "native:minecraft");
+        // Vanilla.
+        let van = c(&["/opt/jre/bin/javaw", "-Djava.library.path=natives", "net.minecraft.client.main.Main", "--version", "1.20.1"]).unwrap();
+        assert_eq!(van.key, "native:minecraft");
+        assert_eq!(c(&["java", "-cp", "x.jar", "org.quiltmc.loader.impl.launch.knot.KnotClient"]).unwrap().key, "native:minecraft");
+        // Crash Assistant's watchdog JVM, Prism's Java check and servers are not the game.
+        assert!(c(&["java", "-Dminecraft.launcher.brand=x", "-cp", "ca.jar", "dev.kostromdan.mods.crash_assistant.app.class_loading.Boot"]).is_none());
+        assert!(c(&["java", "-jar", "/tmp/JavaCheck.jar"]).is_none());
+        assert!(c(&["java", "-Xmx8G", "-jar", "server.jar", "nogui"]).is_none());
+        assert!(c(&["java", "-cp", "x", "net.fabricmc.loader.impl.launch.knot.KnotServer"]).is_none());
+        assert!(c(&["java", "@libraries/unix_args.txt", "cpw.mods.bootstraplauncher.BootstrapLauncher", "--launchTarget", "forgeserver"]).is_none());
+        assert!(c(&["java", "-jar", "some-other-app.jar"]).is_none());
+        // Prism Launcher, by path.
+        let prism = c(&["/home/u/.local/share/PrismLauncher/java/bin/java", "net.minecraft.client.main.Main"]).unwrap();
+        assert_eq!(prism.launcher, "prism");
+        assert_eq!(redact("/x/java --accessToken abc"), "/x/java [arguments hidden]");
+        assert_eq!(redact("/games/Foo.exe"), "/games/Foo.exe");
+    }
+
+    #[test]
+    fn steam_paths_in_tool_arguments_are_not_games() {
+        let lib = "/home/u/.local/share/Steam/steamapps/common/Some Game";
+        assert!(c(&["bash", "-c", &format!("mkdir -p \"{lib}/cfg\"")]).is_none());
+        assert!(c(&["/usr/bin/nvim", &format!("{lib}/cfg/autoexec.cfg")]).is_none());
+        assert!(c(&["tail", "-f", &format!("{lib}/console.log")]).is_none());
+        let shell = format!("source /tmp/x.sh && eval 'sleep 1; true \"{lib}/x\" --token SECRET'");
+        assert!(c(&["/bin/bash", "-c", &shell]).is_none());
+        assert!(c(&["-bash", "-c", &shell]).is_none());
+        assert_eq!(steam_path_in_arg(&shell), format!("{lib}/x"));
+        // The game binary itself, or a runtime given the game's files, still counts.
+        assert_eq!(c(&[&format!("{lib}/game_linux64")]).unwrap().key, "steam:some game");
+        assert_eq!(c(&["/usr/bin/java", "-jar", &format!("{lib}/game.jar")]).unwrap().key, "steam:some game");
+    }
+
+    #[test]
+    fn steam_paths_keep_only_the_path() {
+        assert_eq!(steam_path_in_arg("/mnt/My Games/SteamLibrary/steamapps/common/Foo Bar/foo.x86_64"), "/mnt/My Games/SteamLibrary/steamapps/common/Foo Bar/foo.x86_64");
+        assert_eq!(steam_path_in_arg("--game=/h/steamapps/common/Foo/foo.bin"), "/h/steamapps/common/Foo/foo.bin");
+        assert_eq!(steam_path_in_arg("cd \"/h/steamapps/common/Foo\"; run --token SECRET"), "/h/steamapps/common/Foo");
+        assert_eq!(steam_path_in_arg("/h/steamapps/common/Foo/run.sh -token SECRET"), "/h/steamapps/common/Foo/run.sh");
+        let d = c(&["/usr/bin/java", "-Dsecret=abc", "-jar", "/h/steamapps/common/Foo/game.jar;--token=SECRET"]).unwrap();
+        assert!(!d.exe_path.contains("SECRET"), "{}", d.exe_path);
+    }
+
+    #[test]
+    fn connect_argument() {
+        let a: Vec<String> = ["hl2_linux", "-game", "tf", "+connect", "203.0.113.7:27015"].iter().map(|s| s.to_string()).collect();
+        assert_eq!(connect_arg(&a).as_deref(), Some("203.0.113.7:27015"));
+        let b: Vec<String> = ["cs2", "+connect", "+map"].iter().map(|s| s.to_string()).collect();
+        assert_eq!(connect_arg(&b), None);
     }
 
     #[test]
