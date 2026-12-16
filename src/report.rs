@@ -82,6 +82,8 @@ pub struct Model {
     pub servers: Vec<SrvSess>,
     /// Games opted out of server tracking (false).
     pub track_servers: HashMap<String, bool>,
+    /// Per-session launcher / instance (recorded since schema v6).
+    pub meta: HashMap<String, (Option<String>, Option<String>)>,
 }
 
 #[derive(Default, Clone, Debug)]
@@ -304,7 +306,8 @@ impl Model {
             .iter()
             .map(|e| (e.id.clone(), cfg.servers_for(&e.id, e.raw_name.as_deref().unwrap_or(&e.name))))
             .collect();
-        Ok(Model { tz, now, entries, idx, sessions, baseline, baseline_rows, perf, envs, servers, track_servers })
+        let meta = db.session_meta().unwrap_or_default();
+        Ok(Model { tz, now, entries, idx, sessions, baseline, baseline_rows, perf, envs, servers, track_servers, meta })
     }
 
     pub fn entry(&self, id: &str) -> Option<&Entry> {
@@ -315,7 +318,7 @@ impl Model {
         !e.ignored && !e.hidden
     }
 
-    fn visible_id(&self, id: &str) -> bool {
+    pub fn visible_id(&self, id: &str) -> bool {
         self.entry(id).is_some_and(|e| self.visible(e))
     }
 
@@ -346,7 +349,7 @@ impl Model {
         t
     }
 
-    fn entry_json(&self, e: &Entry, t: &Totals, grand: i64, include_baseline: bool) -> Value {
+    pub fn entry_json(&self, e: &Entry, t: &Totals, grand: i64, include_baseline: bool) -> Value {
         let total = if include_baseline { t.total() } else { t.tracked };
         json!({
             "id": e.id, "name": e.name, "kind": e.kind,
@@ -449,6 +452,10 @@ impl Model {
             "source": s.source, "open": s.open,
             "start": s.start, "end": s.end, "duration_secs": s.end - s.start,
             "time_range": range, "date_label": date,
+            "when_label": tz::when_label(self.tz, s.start, self.now),
+            "end_clock": tz::fmt_local(self.tz, s.end, "%H:%M"),
+            "session_launcher": self.meta.get(&s.id).and_then(|m| m.0.clone()),
+            "instance": self.meta.get(&s.id).and_then(|m| m.1.clone()),
             "start_local": tz::fmt_local(self.tz, s.start, "%Y-%m-%d %H:%M"),
             "perf": self.perf.get(&s.id),
             "env": self.envs.get(&s.id),
@@ -614,7 +621,16 @@ impl Model {
                 Some(g) => s.game == g,
                 None => true,
             })
-            .filter(|s| launcher.is_none_or(|l| self.entry(&s.game).is_some_and(|e| e.launcher == l)))
+            .filter(|s| {
+                launcher.is_none_or(|l| {
+                    self.entry(&s.game).is_some_and(|e| {
+                        // "minecraft" is a platform: every Minecraft launcher; other
+                        // launchers leave out the Minecraft entries they run.
+                        let mc = crate::platform::is_minecraft(e);
+                        if l == "minecraft" { mc } else { e.launcher == l }
+                    })
+                })
+            })
             .filter(|s| from.is_none_or(|d| tz::local_date(self.tz, s.end) >= d))
             .filter(|s| to.is_none_or(|d| tz::local_date(self.tz, s.start) <= d))
             .collect()
@@ -703,7 +719,16 @@ impl Model {
             .iter()
             .filter(|s| self.visible_id(&s.game) || game == Some(s.game.as_str()))
             .filter(|s| game.is_none_or(|g| s.game == g))
-            .filter(|s| launcher.is_none_or(|l| self.entry(&s.game).is_some_and(|e| e.launcher == l)))
+            .filter(|s| {
+                launcher.is_none_or(|l| {
+                    self.entry(&s.game).is_some_and(|e| {
+                        // "minecraft" is a platform: every Minecraft launcher; other
+                        // launchers leave out the Minecraft entries they run.
+                        let mc = crate::platform::is_minecraft(e);
+                        if l == "minecraft" { mc } else { e.launcher == l }
+                    })
+                })
+            })
             .collect();
         let mut hours = [0i64; 24];
         for s in &sess {

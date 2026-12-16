@@ -64,11 +64,22 @@ Hours you played before installing pb-track (your historical baseline) belong in
 
 **Settings** in the sidebar edits `config.toml` directly. Each change is saved immediately (comments are kept), and the indicator turns to "daemon reloaded" once the daemon has picked it up. The page covers:
 
+- **Interface:** *Experimental UI* (on by default) switches between the overhauled dashboard and the classic layout; every route (`#/`, `#/library`, `#/sessions`, `#/manage`, `#/settings`, `#/game/<id>`, `#/platform/<id>`) works in both. *Poweruser mode* widens the limits of every threshold on the page (for example a 0 s minimum session, a 1 s timeline bucket or a 2000 FPS floor), adds FPS-min, frame-time-max and power series to the graphs, and shows **Poweruser tuning**: graph resolution (points per graph, 0 = every stored bucket), Top/Recent Games rows, sessions per page, and Roblox FPS-cap clamping.
+- **Theme:** Pywal or Default Dark (moved here from the sidebar).
+- **Export:** sessions as CSV, everything as JSON, and `config.toml` (moved here from the page headers).
 - **General:** dashboard title, daemon and systemd status, config export, and reset to defaults (aliases, ignores, timezone and theme are kept; the old file is backed up).
 - **Polling & filtering:** poll interval (250 ms to 5 s, default 1 s), the 90 s relaunch merge window, minimum session length, MangoHud ingestion interval, and the loading/stall filter. By default the filter drops samples below 10 FPS or above 250 ms frame time, and trims the first and last 10 s of each log.
 - **Tracking sources** on/off.
 - **Metric visibility** for every number on the dashboard.
 - **MangoHud:** log folder, `log_interval`, invisible overlay (`alpha=0`), a button that writes those settings into `MangoHud.conf` (backing it up first), auto-cleanup, retention, and cover-art fetching.
+
+## Experimental UI
+
+- **Sidebar:** search (Ctrl+K), the five pages, and a **Platforms** list: Minecraft, Roblox, Steam and Epic always, plus any other launcher with sessions. Switching is instant; pages come from a short-lived cache and refresh in the background without closing open graphs or resetting inputs.
+- **Overview:** live card, six summary cards (baseline hours are named *baseline*), **Top Games** and **Recent Games** with launcher badges, Europe/Stockholm times ("Today, 13:42") and a source filter, then habits.
+- **Minecraft** (`#/platform/minecraft`): every Minecraft launcher (Modrinth, Prism, native…) combined, with each launcher's share; servers, singleplayer worlds and Realms with the server's own MOTD as the description (the address alone when no MOTD is known); and top mods, resource packs and shaders when they could be read from the instance folder.
+- **Roblox:** total time and a per-experience table. No lobby player lists.
+- **Graphs:** full width, FPS on the left axis and percentages on the right (temperatures share it when they stay under 100), clock times on the x axis, legend pills per series, and a **Raw | Unfiltered** switch. *Raw* is the stored 5 s buckets; *Unfiltered* re-reads the MangoHud log still on disk with no loading/stall filter (disabled, with the reason, when the log is gone). Short sessions are drawn as steps across the full width.
 
 ## MangoHud
 
@@ -97,10 +108,19 @@ While a game runs, pb-track looks for the server you are on and records it as a 
 - **Minecraft:** read from the instance's `logs/latest.log` (`Connecting to <host>, <port>`). A server ends on disconnect, on `Stopping!`, or when you open a singleplayer world. Simple Voice Chat lines are ignored. The port is shown only when it is not 25565.
 - **Source and GoldSrc games** (TF2, CS, HL2 mods…): start them with `-condebug` so they write `console.log`. pb-track reads `Connected to <ip>:<port>` and `Map: <map>` from it. A `+connect <ip>` launch option is also used as a hint.
 - **Other games:** from the game's own UDP/TCP connections (`/proc/<pid>/net`, filtered to the game's sockets). Loopback, LAN broadcast, multicast, DNS (53), HTTP/HTTPS (80/443) and a few other service ports are ignored. A connection must stay up for `min_secs` (default 20) before it counts. Games that only use unconnected UDP sockets are not seen this way.
-- **Names:** addresses are named by reverse DNS, and Steam games also by a Source query (A2S_INFO) to the server you are on. Set `resolve_names = false` to turn this off.
+- **Names:** addresses are named by reverse DNS, and Steam games also by a Source query (A2S_INFO) to the server you are on. Minecraft servers get one server-list ping per session (3 s timeout) for their MOTD. Set `resolve_names = false` to turn all of this off.
+- **Worlds and Realms:** `Preparing level "<name>"` in `latest.log` records a singleplayer world; Realms connections are recorded as one *Minecraft Realm* entry (the log does not name the realm).
+- **Mods and packs:** every 5 minutes while Minecraft runs, the instance folder (the game's working directory) is read for `mods/*.jar`, enabled resource packs in `options.txt`, and the Iris/OptiFine shader pack. Only names are stored, per session.
 - **Opt out** per game with the *Track servers* toggle on its page, or turn tracking off entirely in Settings → Servers & matches. Roblox keeps its own per-experience tracking.
 
 ```toml
+[ui]
+experimental_ui = true
+poweruser = false
+graph_points = 2000   # 0 = every stored bucket
+top_games = 8
+sessions_page = 150
+
 [servers]
 track_servers = true
 socket_detection = true
@@ -123,7 +143,7 @@ FPS is never estimated. Without a source it is stored as `NULL` and shown as `�
 - **Every open minute counts.** There is no idle detection.
 - **Rejoins:** leaving and rejoining the same game within `hop_merge_secs` (default 90) continues the session.
 - **Roblox experiences:** leaving an experience (back to Sober's menu) or joining another place closes the experience session at once; the dashboard then shows *in the Sober menu* with its own timer. Rejoining the same canonical experience (any of its grouped places) within `hop_merge_secs` continues its session, but only if no other experience was played in between. Each experience gets its own live telemetry and its own slice of Sober's MangoHud log.
-- **Roblox FPS:** Sober renders far past its frame cap in menus and loading screens. For Roblox sessions a cap (e.g. 240) is detected from the frames, and averages, median and "high" never count bursts above it; without a cap, a thin tail of frames faster than 3× the median is ignored. A Sober log must really overlap a session (30 s, or a quarter of a short log) to be matched to it.
+- **Roblox FPS:** Sober renders far past its frame cap in menus and loading screens. For Roblox sessions a cap (e.g. 240) is detected from the frames, and averages, median and "high" never count bursts above it; without a cap, a thin tail of frames faster than 3× the median is ignored (turn this off with `[mangohud] roblox_fps_clamp = false`). A Sober log must really overlap a session (30 s, or a quarter of a short log) to be matched to it.
 - **Crashes:** a heartbeat is written every 30 s. After a crash, sessions close at their last heartbeat.
 - **Suspend:** wall clock is compared with the monotonic clock, so suspended time is never counted.
 - **Midnight:** sessions stay whole in the log (for example "23:40 to 01:15 on December 12–13"). For daily totals, streaks, clock and weekday charts and the heatmap, they are split at local midnight in `timezone` (default `Europe/Stockholm`).
@@ -132,7 +152,7 @@ FPS is never estimated. Without a source it is stored as `NULL` and shown as `�
 
 ## Theme
 
-The dashboard follows Pywal / Pywalfox. It reads `$XDG_CACHE_HOME/wal/colors.json` (or the path in `[theme] wal_colors_path`), watches it, and restyles open tabs when the file changes. Use the Theme toggle in the sidebar to switch between Pywal and the built-in Default Dark palette. A missing or invalid file falls back to Default Dark.
+The dashboard follows Pywal / Pywalfox. It reads `$XDG_CACHE_HOME/wal/colors.json` (or the path in `[theme] wal_colors_path`), watches it, and restyles open tabs when the file changes. Use Settings → Theme (or the sidebar toggle in the classic layout) to switch between Pywal and the built-in Default Dark palette. A missing or invalid file falls back to Default Dark.
 
 ## Files
 
@@ -140,7 +160,7 @@ The dashboard follows Pywal / Pywalfox. It reads `$XDG_CACHE_HOME/wal/colors.jso
 |---|---|
 | Config | `~/.config/pb-track/config.toml`. Documented, and reloaded automatically. |
 | Baseline | `~/.config/pb-track/baseline.json` |
-| Database | `~/.local/share/pb-track/pb-track.db`, migrated with `PRAGMA user_version`. A copy is taken before each migration. |
+| Database | `~/.local/share/pb-track/pb-track.db`, migrated with `PRAGMA user_version` (schema 6 adds `session_meta`, `mc_content` and `server_info`; migrations only add tables). A copy is taken before each migration. |
 | Backups | `~/.local/share/pb-track/backups/`: weekly `VACUUM INTO` snapshots, the 8 newest kept. |
 | Artwork | `~/.cache/pb-track/media/` |
 | Live state | `$XDG_RUNTIME_DIR/pb-track/` |
@@ -149,7 +169,7 @@ The dashboard follows Pywal / Pywalfox. It reads `$XDG_CACHE_HOME/wal/colors.jso
 
 The API serves JSON on loopback. Requests that change data must send the `X-PB-Track: 1` header.
 
-- **Read:** `GET /api/live`, `/api/theme`, `/api/summary`, `/api/games`, `/api/games/:id`, `/api/games/:id/perf` (lifetime stats, groups by driver/runtime, and the baseline-vs-recent `delta`), `/api/sessions`, `/api/sessions/:id/telemetry`, `/api/insights`, `/api/settings`, `/api/settings/status`, `/api/settings/export`, `/api/export.json`, `/api/export.csv`, `/media/:file`. Game detail includes `servers`, and sessions, session telemetry and the JSON export include their server sessions.
+- **Read:** `GET /api/live`, `/api/theme`, `/api/summary`, `/api/games`, `/api/games/:id`, `/api/games/:id/perf` (lifetime stats, groups by driver/runtime, and the baseline-vs-recent `delta`), `/api/sessions`, `/api/sessions/:id/telemetry` (`?mode=unfiltered` for every MangoHud row), `/api/platforms`, `/api/platform/:id`, `/api/insights`, `/api/settings`, `/api/settings/status`, `/api/settings/export`, `/api/export.json`, `/api/export.csv`, `/media/:file`. Game detail includes `servers`, and sessions, session telemetry and the JSON export include their server sessions.
 - **Write:** `POST /api/live/fps`, `/api/games/alias`, `/api/games/ignore`, `/api/games/merge`, `/api/games/servers` (`{"id": …, "track": false}`), `/api/games/:id/media`, `/api/sessions/:id/split`, `DELETE /api/sessions/:id`
 - **Settings:** `PATCH` (or `POST`) `/api/settings` with a partial object, for example `{"polling": {"poll_interval_ms": 500}, "metrics": {"vram": false}}`. It is all-or-nothing: if any value is invalid, nothing is saved and the error says why. Also `POST /api/settings/reset`, `/api/settings/mangohud/apply`, `/api/settings/mangohud/ingest` and `/api/settings/stores/import`.
 

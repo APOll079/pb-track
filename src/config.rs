@@ -85,6 +85,9 @@ retention_hours = 24
 # Used by the MangoHud.conf helper in Settings.
 log_interval_ms = 100
 invisible = true
+# Clamp Roblox (Sober) FPS to its frame cap so unthrottled menu/loading bursts
+# don't inflate averages. false = keep every frame as logged.
+roblox_fps_clamp = true
 "#;
 const SERVERS_BLOCK: &str = r#"
 [servers]
@@ -112,6 +115,18 @@ const UI_BLOCK: &str = r#"
 title = ""
 # Fetch cover art and icons automatically in the background.
 auto_fetch_art = true
+# The overhauled dashboard (platform tabs, session cards, dual-axis graphs).
+# false = the classic layout. Every page works in both.
+experimental_ui = true
+# Poweruser mode: wider limits for thresholds in Settings, raw / unfiltered
+# telemetry views and the tuning knobs below.
+poweruser = false
+# Most points drawn per performance graph (0 = every stored 5 s bucket).
+graph_points = 2000
+# Rows in the Overview's Top Games and Recent Games lists.
+top_games = 8
+# Sessions loaded per page on the Sessions page.
+sessions_page = 150
 "#;
 
 pub const DEFAULT_CONFIG: &str = r#"# pb-track configuration. The daemon reloads this file automatically.
@@ -244,12 +259,27 @@ retention_hours = 24
 # Used by the MangoHud.conf helper in Settings.
 log_interval_ms = 100
 invisible = true
+# Clamp Roblox (Sober) FPS to its frame cap so unthrottled menu/loading bursts
+# don't inflate averages. false = keep every frame as logged.
+roblox_fps_clamp = true
 
 [ui]
 # Custom dashboard title (empty = "pb-track").
 title = ""
 # Fetch cover art and icons automatically in the background.
 auto_fetch_art = true
+# The overhauled dashboard (platform tabs, session cards, dual-axis graphs).
+# false = the classic layout. Every page works in both.
+experimental_ui = true
+# Poweruser mode: wider limits for thresholds in Settings, raw / unfiltered
+# telemetry views and the tuning knobs below.
+poweruser = false
+# Most points drawn per performance graph (0 = every stored 5 s bucket).
+graph_points = 2000
+# Rows in the Overview's Top Games and Recent Games lists.
+top_games = 8
+# Sessions loaded per page on the Sessions page.
+sessions_page = 150
 
 [servers]
 # Track which server / match you are on, next to the game's own session
@@ -422,6 +452,9 @@ pub struct MangohudConfig {
     pub retention_hours: u64,
     pub log_interval_ms: u64,
     pub invisible: bool,
+    /// Clamp Roblox (Sober) FPS to the detected frame cap, dropping unthrottled
+    /// menu / loading bursts from averages.
+    pub roblox_fps_clamp: bool,
 }
 
 impl Default for MangohudConfig {
@@ -436,6 +469,7 @@ impl Default for MangohudConfig {
             retention_hours: 24,
             log_interval_ms: 100,
             invisible: true,
+            roblox_fps_clamp: true,
         }
     }
 }
@@ -445,11 +479,24 @@ impl Default for MangohudConfig {
 pub struct UiConfig {
     pub title: String,
     pub auto_fetch_art: bool,
+    pub experimental_ui: bool,
+    pub poweruser: bool,
+    pub graph_points: u32,
+    pub top_games: u32,
+    pub sessions_page: u32,
 }
 
 impl Default for UiConfig {
     fn default() -> Self {
-        UiConfig { title: String::new(), auto_fetch_art: true }
+        UiConfig {
+            title: String::new(),
+            auto_fetch_art: true,
+            experimental_ui: true,
+            poweruser: false,
+            graph_points: 2000,
+            top_games: 8,
+            sessions_page: 150,
+        }
     }
 }
 

@@ -7,6 +7,7 @@ mod db;
 mod hw;
 mod mango;
 mod media;
+mod platform;
 mod procscan;
 mod report;
 mod roblox_api;

@@ -48,7 +48,55 @@ const FIELDS: &[(&str, &str, &str, &str, Ty)] = &[
     ("servers", "socket_detection", "servers", "socket_detection", Ty::Bool),
     ("servers", "min_secs", "servers", "min_secs", Ty::Int(5, 600)),
     ("servers", "resolve_names", "servers", "resolve_names", Ty::Bool),
+    ("mangohud", "roblox_fps_clamp", "mangohud", "roblox_fps_clamp", Ty::Bool),
+    ("ui", "experimental_ui", "ui", "experimental_ui", Ty::Bool),
+    ("ui", "poweruser", "ui", "poweruser", Ty::Bool),
+    ("ui", "graph_points", "ui", "graph_points", Ty::Int(0, 20_000)),
+    ("ui", "top_games", "ui", "top_games", Ty::Int(3, 50)),
+    ("ui", "sessions_page", "ui", "sessions_page", Ty::Int(25, 1000)),
 ];
+
+/// Wider limits that apply while Poweruser mode is on. Only thresholds are
+/// relaxed; nothing here can delete data (log retention keeps its 24 h floor).
+const POWER_LIMITS: &[(&str, &str, Ty)] = &[
+    ("polling", "hop_merge_secs", Ty::Int(0, 86_400)),
+    ("polling", "min_session_secs", Ty::Int(0, 86_400)),
+    ("polling", "sample_secs", Ty::Int(1, 600)),
+    ("polling", "min_fps", Ty::Float(0.0, 2000.0)),
+    ("polling", "max_frametime_ms", Ty::Float(1.0, 60_000.0)),
+    ("polling", "trim_secs", Ty::Float(0.0, 3600.0)),
+    ("polling", "ingest_interval_secs", Ty::Int(1, 86_400)),
+    ("mangohud", "log_interval_ms", Ty::Int(1, 60_000)),
+    ("servers", "min_secs", Ty::Int(1, 3600)),
+    ("ui", "graph_points", Ty::Int(0, 1_000_000)),
+    ("ui", "top_games", Ty::Int(1, 500)),
+    ("ui", "sessions_page", Ty::Int(10, 20_000)),
+];
+
+/// The type (with its limits) of a setting, widened in Poweruser mode.
+fn field_ty(section: &str, key: &str, poweruser: bool) -> Option<Ty> {
+    let base = FIELDS.iter().find(|f| f.0 == section && f.1 == key).map(|f| f.4)?;
+    if poweruser {
+        if let Some(p) = POWER_LIMITS.iter().find(|p| p.0 == section && p.1 == key) {
+            return Some(p.2);
+        }
+    }
+    Some(base)
+}
+
+/// `{"polling.min_fps": [0, 1000], …}`: the numeric limits the dashboard enforces.
+fn limits(poweruser: bool) -> Value {
+    let mut m = Map::new();
+    for f in FIELDS {
+        let lim = match field_ty(f.0, f.1, poweruser) {
+            Some(Ty::Int(lo, hi)) => json!([lo, hi]),
+            Some(Ty::Float(lo, hi)) => json!([lo, hi]),
+            _ => continue,
+        };
+        m.insert(format!("{}.{}", f.0, f.1), lim);
+    }
+    Value::Object(m)
+}
 
 /// The settings the dashboard shows, from an already loaded config.
 pub fn view(cfg: &Config) -> Value {
@@ -85,7 +133,16 @@ pub fn view(cfg: &Config) -> Value {
             "auto_cleanup": m.auto_cleanup,
             "retention_hours": m.retention_hours,
             "auto_fetch_art": cfg.ui.auto_fetch_art,
+            "roblox_fps_clamp": m.roblox_fps_clamp,
         },
+        "ui": {
+            "experimental_ui": cfg.ui.experimental_ui,
+            "poweruser": cfg.ui.poweruser,
+            "graph_points": cfg.ui.graph_points,
+            "top_games": cfg.ui.top_games,
+            "sessions_page": cfg.ui.sessions_page,
+        },
+        "limits": limits(cfg.ui.poweruser),
         "servers": {
             "track_servers": cfg.servers.track_servers,
             "socket_detection": cfg.servers.socket_detection,
@@ -146,6 +203,11 @@ fn coerce(v: &Value, ty: Ty, name: &str) -> Result<toml_edit::Value> {
 /// Returns the dotted names that changed.
 pub fn apply(patch: &Value) -> Result<Vec<String>> {
     let obj = patch.as_object().context("send a JSON object")?;
+    // Poweruser limits apply when the mode is on, or is being turned on in this same patch.
+    let poweruser = match patch.pointer("/ui/poweruser").and_then(Value::as_bool) {
+        Some(p) => p,
+        None => Config::load_or_create().map(|c| c.ui.poweruser).unwrap_or(false),
+    };
     let mut edits: Vec<(&str, &str, toml_edit::Value, String)> = Vec::new();
     for (section, inner) in obj {
         let inner = inner.as_object().with_context(|| format!("{section} must be an object"))?;
@@ -160,9 +222,10 @@ pub fn apply(patch: &Value) -> Result<Vec<String>> {
                 edits.push(("metrics", key, b.into(), name));
                 continue;
             }
-            let Some(&(_, _, table, key, ty)) = FIELDS.iter().find(|f| f.0 == section && f.1 == k) else {
+            let Some(&(_, _, table, key, _)) = FIELDS.iter().find(|f| f.0 == section && f.1 == k) else {
                 bail!("unknown setting {name}");
             };
+            let ty = field_ty(section, k, poweruser).unwrap();
             let val = coerce(v, ty, &name)?;
             if section == "mangohud" && k == "folder" {
                 let s = val.as_str().unwrap_or("");
@@ -334,4 +397,17 @@ mod tests {
             assert!(doc["metrics"].as_table().unwrap().contains_key(n));
         }
     }
+
+    #[test]
+    fn poweruser_widens_only_thresholds() {
+        assert!(matches!(field_ty("polling", "min_session_secs", false), Some(Ty::Int(0, 3600))));
+        assert!(matches!(field_ty("polling", "min_session_secs", true), Some(Ty::Int(0, 86_400))));
+        // Retention keeps its 24 h floor either way.
+        assert!(matches!(field_ty("mangohud", "retention_hours", true), Some(Ty::Int(24, _))));
+        assert!(field_ty("nope", "x", true).is_none());
+        let l = limits(true);
+        assert_eq!(l["polling.max_frametime_ms"], json!([1.0, 60000.0]));
+        assert_eq!(limits(false)["ui.graph_points"], json!([0, 20000]));
+    }
+
 }

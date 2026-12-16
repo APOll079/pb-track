@@ -73,6 +73,21 @@ pub fn fmt_local(tz: Tz, ts: i64, f: &str) -> String {
     tz.timestamp_opt(ts, 0).single().map(|d| d.format(f).to_string()).unwrap_or_default()
 }
 
+/// "Today, 13:42", "Yesterday, 22:17", "Dec 15, 22:17" (year added when not this year).
+pub fn when_label(tz: Tz, ts: i64, now: i64) -> String {
+    let (d, n) = (local_date(tz, ts), local_date(tz, now));
+    let hm = fmt_local(tz, ts, "%H:%M");
+    if d == n {
+        format!("Today, {hm}")
+    } else if n.pred_opt() == Some(d) {
+        format!("Yesterday, {hm}")
+    } else if d.year() == n.year() {
+        format!("{}, {hm}", fmt_local(tz, ts, "%b %-d"))
+    } else {
+        format!("{}, {hm}", fmt_local(tz, ts, "%b %-d %Y"))
+    }
+}
+
 pub fn iso(tz: Tz, ts: i64) -> String {
     tz.timestamp_opt(ts, 0).single().map(|d| d.to_rfc3339()).unwrap_or_default()
 }

@@ -6,6 +6,12 @@
 
 use anyhow::{bail, Context, Result};
 use rusqlite::{params, Connection, OptionalExtension};
+use std::collections::HashMap;
+
+/// (launcher, instance) recorded for a session.
+pub type SessionMeta = (Option<String>, Option<String>);
+/// (motd, version, fetched_at) for a server key.
+pub type ServerInfo = (Option<String>, Option<String>, i64);
 use std::path::PathBuf;
 
 use crate::util::data_dir;
@@ -14,7 +20,7 @@ pub fn db_path() -> PathBuf {
     data_dir().join("pb-track.db")
 }
 
-pub const SCHEMA_VERSION: i64 = 5;
+pub const SCHEMA_VERSION: i64 = 6;
 
 /// v3: per-session performance summaries and a bucketed timeline.
 /// `session_id` is the dashboard id: "a<rowid>" (app) or "r<rowid>" (Roblox).
@@ -83,6 +89,29 @@ CREATE TABLE IF NOT EXISTS server_names (
     server_key  TEXT PRIMARY KEY,
     name        TEXT NOT NULL,
     resolved_at INTEGER NOT NULL
+);
+"#;
+
+/// v6 (additive): per-session launcher / instance, Minecraft mods, resource
+/// packs and shaders seen in a session, and server status (MOTD) lookups.
+const SCHEMA_V6: &str = r#"
+CREATE TABLE IF NOT EXISTS session_meta (
+    session_id TEXT PRIMARY KEY,
+    launcher   TEXT,
+    instance   TEXT
+);
+CREATE TABLE IF NOT EXISTS mc_content (
+    session_id TEXT NOT NULL,
+    kind       TEXT NOT NULL,
+    name       TEXT NOT NULL,
+    PRIMARY KEY (session_id, kind, name)
+) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS server_info (
+    server_key TEXT PRIMARY KEY,
+    motd       TEXT,
+    version    TEXT,
+    players    TEXT,
+    fetched_at INTEGER NOT NULL
 );
 "#;
 
@@ -378,6 +407,10 @@ impl Db {
         if version < 5 {
             c.execute_batch(&format!("BEGIN; {SCHEMA_V5} PRAGMA user_version = 5; COMMIT;"))
                 .context("migrating database to v5")?;
+        }
+        if version < 6 {
+            c.execute_batch(&format!("BEGIN; {SCHEMA_V6} PRAGMA user_version = 6; COMMIT;"))
+                .context("migrating database to v6")?;
         }
         // Idempotent: re-key history recorded under anti-cheat / bootstrap stubs.
         self.canonicalize_stubs().context("moving stub sessions to the real game")?;
@@ -693,6 +726,69 @@ impl Db {
 
     pub fn server_name(&self, server_key: &str) -> Result<Option<String>> {
         Ok(self.conn.query_row("SELECT name FROM server_names WHERE server_key = ?1", [server_key], |r| r.get(0)).optional()?)
+    }
+
+    /// Launcher (and instance / profile folder name) of one session, e.g. ("modrinth", "Fabulously Optimized").
+    pub fn set_session_meta(&self, sid: &str, launcher: Option<&str>, instance: Option<&str>) -> Result<()> {
+        self.conn.execute(
+            "INSERT INTO session_meta (session_id, launcher, instance) VALUES (?1, ?2, ?3)
+             ON CONFLICT(session_id) DO UPDATE SET launcher = COALESCE(excluded.launcher, launcher),
+                                                   instance = COALESCE(excluded.instance, instance)",
+            params![sid, launcher, instance],
+        )?;
+        Ok(())
+    }
+
+    pub fn session_meta(&self) -> Result<HashMap<String, SessionMeta>> {
+        let mut st = self.conn.prepare("SELECT session_id, launcher, instance FROM session_meta")?;
+        let rows = st.query_map([], |r| Ok((r.get::<_, String>(0)?, (r.get(1)?, r.get(2)?))))?;
+        Ok(rows.collect::<std::result::Result<_, _>>()?)
+    }
+
+    /// Record mods / resource packs / shaders in use during a session (idempotent).
+    pub fn add_mc_content(&self, sid: &str, items: &[(&str, String)]) -> Result<usize> {
+        let mut n = 0;
+        let mut st = self.conn.prepare("INSERT OR IGNORE INTO mc_content (session_id, kind, name) VALUES (?1, ?2, ?3)")?;
+        for (kind, name) in items {
+            n += st.execute(params![sid, kind, name])?;
+        }
+        Ok(n)
+    }
+
+    /// (session id, kind, name) for every recorded session.
+    pub fn mc_content(&self) -> Result<Vec<(String, String, String)>> {
+        let mut st = self.conn.prepare("SELECT session_id, kind, name FROM mc_content")?;
+        let rows = st.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
+        Ok(rows.collect::<std::result::Result<_, _>>()?)
+    }
+
+    pub fn set_server_info(&self, server_key: &str, motd: Option<&str>, version: Option<&str>, players: Option<&str>, now: i64) -> Result<()> {
+        self.conn.execute(
+            "INSERT INTO server_info (server_key, motd, version, players, fetched_at) VALUES (?1, ?2, ?3, ?4, ?5)
+             ON CONFLICT(server_key) DO UPDATE SET motd = COALESCE(excluded.motd, motd),
+                 version = COALESCE(excluded.version, version), players = COALESCE(excluded.players, players),
+                 fetched_at = excluded.fetched_at",
+            params![server_key, motd, version, players, now],
+        )?;
+        Ok(())
+    }
+
+    /// server_key → (motd, version, fetched_at).
+    pub fn server_infos(&self) -> Result<HashMap<String, ServerInfo>> {
+        let mut st = self.conn.prepare("SELECT server_key, motd, version, fetched_at FROM server_info")?;
+        let rows = st.query_map([], |r| Ok((r.get::<_, String>(0)?, (r.get(1)?, r.get(2)?, r.get(3)?))))?;
+        Ok(rows.collect::<std::result::Result<_, _>>()?)
+    }
+
+    /// Mango log paths that cover a session: its own logs, and logs it has a slice of.
+    pub fn mango_paths_for(&self, sid: &str) -> Result<Vec<(String, Option<i64>)>> {
+        let mut st = self.conn.prepare(
+            "SELECT path, started_at FROM mango_files WHERE session_id = ?1 AND deleted_at IS NULL
+             UNION SELECT f.path, f.started_at FROM mango_slices s JOIN mango_files f ON f.path = s.path
+             WHERE s.session_id = ?1 AND f.deleted_at IS NULL",
+        )?;
+        let rows = st.query_map([sid], |r| Ok((r.get(0)?, r.get(1)?)))?;
+        Ok(rows.collect::<std::result::Result<_, _>>()?)
     }
 
     pub fn server_sessions(&self) -> Result<Vec<ServerSession>> {

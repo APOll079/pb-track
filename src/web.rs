@@ -112,6 +112,8 @@ pub fn router(db: Db, port: u16) -> Router {
         .route("/api/sessions/{id}", axum::routing::delete(api_delete_session))
         .route("/api/sessions/{id}/split", post(api_split))
         .route("/api/insights", get(api_insights))
+        .route("/api/platforms", get(|State(st): State<St>| async move { with_model(&st, crate::platform::list) }))
+        .route("/api/platform/{p}", get(api_platform))
         .route("/api/manage", get(api_manage))
         .route("/api/media/refresh", post(api_media_refresh))
         .route("/api/export.json", get(api_export_json))
@@ -233,6 +235,10 @@ async fn api_live(State(st): State<St>) -> Response {
         "daemon_config_mtime": state.as_ref().and_then(|s| s.config_mtime),
         "config_mtime": crate::settings::config_mtime(),
         "metrics": cfg.metrics,
+        "ui": {
+            "experimental_ui": cfg.ui.experimental_ui, "poweruser": cfg.ui.poweruser,
+            "graph_points": cfg.ui.graph_points, "top_games": cfg.ui.top_games, "sessions_page": cfg.ui.sessions_page,
+        },
         "title": cfg.title(),
     }))
     .into_response()
@@ -263,13 +269,34 @@ async fn api_theme() -> Response {
     r
 }
 
-async fn api_telemetry(State(st): State<St>, Path(id): Path<String>) -> Response {
+#[derive(Deserialize)]
+struct TelQ {
+    mode: Option<String>,
+}
+
+async fn api_telemetry(State(st): State<St>, Path(id): Path<String>, Query(q): Query<TelQ>) -> Response {
     let tz = Config::load_or_create().unwrap_or_default().tz();
+    let unfiltered = q.mode.as_deref() == Some("unfiltered");
     let db = st.db.lock().unwrap();
     let r = (|| -> Result<Value> {
         let (start, end) = db.session_bounds(&id)?.context("no such session")?;
         let summary = crate::telemetry::load_summary(&db, &id)?;
-        let rows = crate::telemetry::timeline(&db, &id)?;
+        let mut rows = serde_json::to_value(crate::telemetry::timeline(&db, &id)?)?;
+        // "Unfiltered": the session's MangoHud logs read again, every row kept.
+        let mut mode = "raw";
+        let mut source = json!(null);
+        // Cheap check for the normal view; the logs are only read when asked for.
+        let mut unfiltered_available = end.is_some()
+            && db.mango_paths_for(&id)?.iter().any(|(p, s)| s.is_some() && std::path::Path::new(p).is_file());
+        if unfiltered && unfiltered_available {
+            let unf = crate::mango::unfiltered_timeline(&db, &id, start, end.unwrap_or(start))?;
+            unfiltered_available = unf.is_some();
+            if let Some((r, n, files)) = unf {
+                rows = json!(r);
+                mode = "unfiltered";
+                source = json!({ "rows": n, "files": files });
+            }
+        }
         let env = crate::telemetry::load_env(&db, &id)?;
         // Servers played during a game session, with their own averages.
         let servers: Vec<Value> = match id.strip_prefix('a').and_then(|n| n.parse::<i64>().ok()) {
@@ -293,6 +320,9 @@ async fn api_telemetry(State(st): State<St>, Path(id): Path<String>) -> Response
             "duration_secs": end.unwrap_or_else(crate::util::now) - start,
             "perf": summary,
             "timeline": rows,
+            "mode": mode,
+            "unfiltered_available": unfiltered_available,
+            "unfiltered_source": source,
             "timezone": tz.name(),
         }))
     })();
@@ -348,7 +378,7 @@ async fn api_sessions(State(st): State<St>, Query(q): Query<SessQ>) -> Response 
         let all = m.sessions_filtered(game, launcher, parse_date(&q.from), parse_date(&q.to));
         let total_secs: i64 = all.iter().map(|s| s.end - s.start).sum();
         let off = q.offset.unwrap_or(0);
-        let lim = q.limit.unwrap_or(100).min(2000);
+        let lim = q.limit.unwrap_or(100).min(20_000);
         let page: Vec<Value> = all.iter().skip(off).take(lim).map(|s| m.session_json(s)).collect();
         json!({ "total": all.len(), "total_secs": total_secs, "offset": off, "sessions": page })
     })
@@ -357,6 +387,18 @@ async fn api_sessions(State(st): State<St>, Query(q): Query<SessQ>) -> Response 
 #[derive(Deserialize)]
 struct InsQ {
     launcher: Option<String>,
+}
+
+async fn api_platform(State(st): State<St>, Path(p): Path<String>) -> Response {
+    let cfg = Config::load_or_create().unwrap_or_default();
+    let db = st.db.lock().unwrap();
+    match Model::load(&db, &cfg) {
+        Ok(m) => match crate::platform::view(&m, &db, &p) {
+            Some(v) => Json(v).into_response(),
+            None => err(StatusCode::NOT_FOUND, "no such platform"),
+        },
+        Err(e) => err(StatusCode::INTERNAL_SERVER_ERROR, format!("{e:#}")),
+    }
 }
 
 async fn api_insights(State(st): State<St>, Query(q): Query<InsQ>) -> Response {

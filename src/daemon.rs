@@ -82,6 +82,15 @@ struct Companion {
     last_seen: i64,
 }
 
+/// Results of lookups run off the daemon's thread.
+enum SrvMsg {
+    Name(String, Option<String>),
+    Status(String, Option<servers::McStatus>),
+}
+
+/// How often a running Minecraft instance's mods / packs are re-read.
+const MC_CONTENT_EVERY: i64 = 300;
+
 /// How one running game's server is found, kept between probes.
 #[derive(Default)]
 struct ServerWatch {
@@ -169,9 +178,11 @@ struct Daemon {
     companions: HashMap<String, Companion>,
     watches: HashMap<String, ServerWatch>,
     last_server_probe: Instant,
-    name_tx: mpsc::UnboundedSender<(String, Option<String>)>,
+    name_tx: mpsc::UnboundedSender<SrvMsg>,
     /// Server keys whose name is being (or was, this run) looked up.
     names_asked: HashSet<String>,
+    /// (Minecraft session id, last time its instance content was read).
+    mc_scanned: Option<(i64, i64)>,
 }
 
 fn mtime(p: &std::path::Path) -> Option<std::time::SystemTime> {
@@ -366,6 +377,7 @@ impl Daemon {
         if self.last_server_probe.elapsed() >= Duration::from_millis(SERVER_PROBE_MS) {
             self.last_server_probe = Instant::now();
             self.probe_servers(now);
+            self.scan_minecraft(now);
         }
 
         // The Roblox experience follows the Sober process.
@@ -460,6 +472,7 @@ impl Daemon {
             }
             _ => match log_err(self.db.start_session(key, now), "start session") {
                 Some(id) => {
+                    log_err(self.db.set_session_meta(&format!("a{id}"), Some(launcher), None), "record session meta");
                     eprintln!("pb-track: started {} ({key}, {launcher})", self.cfg.display_name(key, raw));
                     (id, now)
                 }
@@ -654,6 +667,7 @@ impl Daemon {
         };
         eprintln!("pb-track: {game} — {} (server)", info.label);
         let mut info = info;
+        self.request_server_status(&server_key, &info);
         if let Ok(Some(name)) = self.db.server_name(&server_key) {
             info.label = name;
         } else {
@@ -688,8 +702,49 @@ impl Daemon {
         let k = server_key.to_string();
         tokio::task::spawn_blocking(move || {
             let name = (if try_a2s { servers::a2s_name(addr) } else { None }).or_else(|| servers::reverse_dns(addr.ip()));
-            let _ = tx.send((k, name));
+            let _ = tx.send(SrvMsg::Name(k, name));
         });
+    }
+
+    /// Ask a Minecraft server for its server-list status (MOTD, version), once
+    /// per daemon run. Only the server the player is already on is contacted.
+    fn request_server_status(&mut self, server_key: &str, info: &ServerInfo) {
+        if !self.cfg.servers.resolve_names || !self.names_asked.insert(format!("status:{server_key}")) {
+            return;
+        }
+        let Some((host, port)) = servers::mc_status_target(info) else { return };
+        let tx = self.name_tx.clone();
+        let k = server_key.to_string();
+        tokio::task::spawn_blocking(move || {
+            let st = servers::mc_status(&host, port, Duration::from_secs(3));
+            let _ = tx.send(SrvMsg::Status(k, st));
+        });
+    }
+
+    fn on_server_status(&mut self, server_key: String, st: Option<servers::McStatus>) {
+        let Some(st) = st else { return };
+        log_err(
+            self.db.set_server_info(&server_key, st.motd.as_deref(), st.version.as_deref(), st.players.as_deref(), now()),
+            "store server status",
+        );
+    }
+
+    /// Mods, resource packs and shaders of each running Minecraft instance,
+    /// recorded against its session (and the instance / profile name).
+    fn scan_minecraft(&mut self, now: i64) {
+        let Some(a) = self.active.get(MINECRAFT_KEY) else { return };
+        let sid = format!("a{}", a.session_id);
+        let pids: Vec<u32> = a.pids.clone();
+        let launcher = a.launcher.clone();
+        if self.mc_scanned.is_some_and(|(id, at)| id == a.session_id && now - at < MC_CONTENT_EVERY) {
+            return;
+        }
+        let session_id = a.session_id;
+        let Some(dir) = pids.iter().find_map(|p| servers::mc_instance_dir(*p)) else { return };
+        self.mc_scanned = Some((session_id, now));
+        let items = servers::mc_content(&dir);
+        log_err(self.db.add_mc_content(&sid, &items), "record minecraft content");
+        log_err(self.db.set_session_meta(&sid, Some(&launcher), servers::instance_name(&dir).as_deref()), "record session meta");
     }
 
     fn on_server_name(&mut self, server_key: String, name: Option<String>) {
@@ -725,6 +780,7 @@ impl Daemon {
         }
         let at = now();
         let sample_secs = self.cfg.telemetry.sample_secs as i64;
+        let clamp_roblox = self.cfg.mangohud.roblox_fps_clamp;
         // Bound now, so a just-joined experience gets this very sample.
         let mut bound: HashMap<String, Vec<(String, i64)>> = self.active.keys().map(|k| (k.clone(), self.track_ids(k))).collect();
         let sampler = self.sampler.get_or_insert_with(|| {
@@ -768,7 +824,7 @@ impl Daemon {
             for (sid, started) in &ids {
                 let t = self.tracks.entry(sid.clone()).or_insert_with(|| {
                     let mut t = Track::open(&self.db, sid.clone(), *started, sample_secs);
-                    t.set_clamp(roblox);
+                    t.set_clamp(roblox && clamp_roblox);
                     t
                 });
                 t.add(at, &s);
@@ -1181,7 +1237,7 @@ pub async fn run() -> Result<()> {
 
     let (ntx, mut nrx) = mpsc::unbounded_channel();
     let (rtx, mut rrx) = mpsc::unbounded_channel::<Resolved>();
-    let (stx, mut srx) = mpsc::unbounded_channel::<(String, Option<String>)>();
+    let (stx, mut srx) = mpsc::unbounded_channel::<SrvMsg>();
     let tail = LogTail::new(cfg.sober_log_dirs(), ntx);
     let http = match roblox_api::client() {
         Ok(c) => Some(c),
@@ -1231,6 +1287,7 @@ pub async fn run() -> Result<()> {
         last_server_probe: Instant::now() - Duration::from_secs(10),
         name_tx: stx,
         names_asked: HashSet::new(),
+        mc_scanned: None,
     };
     eprintln!(
         "pb-track {} daemon started (poll {} ms, steam {}, hop merge {}s, tz {})",
@@ -1301,7 +1358,10 @@ pub async fn run() -> Result<()> {
                 }
             }
             Some((place, r)) = rrx.recv() => d.on_resolved(place, r),
-            Some((key, name)) = srx.recv() => d.on_server_name(key, name),
+            Some(msg) = srx.recv() => match msg {
+                SrvMsg::Name(key, name) => d.on_server_name(key, name),
+                SrvMsg::Status(key, st) => d.on_server_status(key, st),
+            },
             _ = sighup.recv() => { d.cfg_mtime = None; d.tick(); }
             _ = sigterm.recv() => break,
             _ = sigint.recv() => break,
@@ -1335,7 +1395,7 @@ impl Daemon {
     fn for_test(db: Db) -> Daemon {
         let (ntx, _nrx) = mpsc::unbounded_channel();
         let (rtx, _rrx) = mpsc::unbounded_channel::<Resolved>();
-        let (stx, _srx) = mpsc::unbounded_channel::<(String, Option<String>)>();
+        let (stx, _srx) = mpsc::unbounded_channel::<SrvMsg>();
         let start = 1_000_000;
         Daemon {
             cfg_mtime: None,
@@ -1373,6 +1433,7 @@ impl Daemon {
             last_server_probe: Instant::now(),
             name_tx: stx,
             names_asked: HashSet::new(),
+            mc_scanned: None,
         }
     }
 }

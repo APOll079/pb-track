@@ -17,7 +17,7 @@
 use anyhow::{Context, Result};
 use rusqlite::{params, OptionalExtension};
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::io::{BufRead, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime};
@@ -202,11 +202,13 @@ pub struct Filter {
     pub min_fps: f64,
     pub max_ft_ms: f64,
     pub trim_secs: f64,
+    /// Clamp Roblox / Sober logs to their frame cap (`[mangohud] roblox_fps_clamp`).
+    pub clamp_roblox: bool,
 }
 
 impl Filter {
     pub fn from(m: &MangohudConfig) -> Filter {
-        Filter { enabled: m.filter_loading, min_fps: m.min_fps, max_ft_ms: m.max_frametime_ms, trim_secs: m.trim_secs }
+        Filter { enabled: m.filter_loading, min_fps: m.min_fps, max_ft_ms: m.max_frametime_ms, trim_secs: m.trim_secs, clamp_roblox: m.roblox_fps_clamp }
     }
     /// Is this row a loading stall?
     pub fn stall(&self, r: &Row) -> bool {
@@ -567,6 +569,99 @@ pub fn analyze_opts(text_reader: impl BufRead, f: &Filter, window: Option<(f64, 
 }
 
 /// Frames a Roblox log needs before its averages are trusted over live sampling.
+/// Every data row of a log with its time in seconds since the first row: no
+/// stall filter, no edge trim, no clamping (the dashboard's "Unfiltered" view).
+pub fn raw_rows(text_reader: impl BufRead) -> Vec<(f64, Row)> {
+    let mut cols: Option<Cols> = None;
+    let mut rows: Vec<Row> = Vec::new();
+    for line in text_reader.lines().map_while(|l| l.ok()) {
+        if let Some(c) = parse_header(&line) {
+            cols = Some(c);
+            continue;
+        }
+        if let Some(r) = cols.as_ref().and_then(|c| parse_row(&line, c)) {
+            rows.push(r);
+        }
+    }
+    let el: Vec<f64> = rows.iter().filter_map(|r| r.elapsed).collect();
+    let times: Vec<f64> = if el.len() == rows.len() && el.len() >= 2 {
+        let mut steps: Vec<f64> = el.windows(2).map(|w| w[1] - w[0]).filter(|d| *d > 0.0).collect();
+        steps.sort_by(|a, b| a.total_cmp(b));
+        let unit = elapsed_unit(steps.get(steps.len() / 2).copied().unwrap_or(1.0));
+        el.iter().map(|e| (e - el[0]) * unit).collect()
+    } else {
+        // No elapsed column: rows follow each other by their frame times.
+        let mut t = 0.0;
+        rows.iter().map(|r| { let at = t; t += r.ft_ms.unwrap_or(0.0) / 1000.0; at }).collect()
+    };
+    times.into_iter().zip(rows).collect()
+}
+
+/// Most points an unfiltered timeline returns (buckets widen past this).
+pub const UNFILTERED_POINTS: i64 = 4000;
+
+/// A session's timeline straight from its MangoHud logs still on disk, in
+/// 1 s buckets (wider for long sessions): every row, loading stalls and menu
+/// bursts included. Adds per-bucket `fps_min` and `frametime_max_ms`.
+/// None when no log of the session is left.
+pub fn unfiltered_timeline(db: &Db, sid: &str, start: i64, end: i64) -> Result<Option<(Vec<serde_json::Value>, u64, usize)>> {
+    let files: Vec<(PathBuf, i64)> = db
+        .mango_paths_for(sid)?
+        .into_iter()
+        .filter_map(|(p, s)| Some((PathBuf::from(p), s?)))
+        .filter(|(p, _)| p.is_file())
+        .collect();
+    if files.is_empty() || end <= start {
+        return Ok(None);
+    }
+    let bucket = ((end - start) as f64 / UNFILTERED_POINTS as f64).ceil().max(1.0) as i64;
+    const N: usize = 13; // fps, ft, cpu, gpu, rss, vram, cpu_mhz, cpu_temp, cpu_w, gpu_mhz, gpu_mem_mhz, gpu_temp, gpu_w
+    let mut acc: BTreeMap<i64, ([f64; N], [u32; N], f64, f64)> = BTreeMap::new();
+    let mut rows = 0u64;
+    for (path, file_start) in &files {
+        let Ok(f) = std::fs::File::open(path) else { continue };
+        for (t, r) in raw_rows(std::io::BufReader::new(f)) {
+            let at = *file_start as f64 + t;
+            if at < start as f64 || at > end as f64 {
+                continue;
+            }
+            rows += 1;
+            let b = ((at - start as f64) as i64 / bucket) * bucket;
+            let e = acc.entry(b).or_insert(([0.0; N], [0; N], f64::INFINITY, 0.0));
+            let vals = [r.fps, r.ft_ms, r.cpu_pct, r.gpu_pct, r.rss_mb, r.vram_mb, r.cpu_mhz, r.cpu_temp, r.cpu_w, r.gpu_mhz, r.gpu_mem_mhz, r.gpu_temp, r.gpu_w];
+            for (i, v) in vals.iter().enumerate() {
+                if let Some(v) = v {
+                    e.0[i] += v;
+                    e.1[i] += 1;
+                }
+            }
+            if let Some(f) = r.fps {
+                e.2 = e.2.min(f);
+            }
+            if let Some(ft) = r.ft_ms {
+                e.3 = e.3.max(ft);
+            }
+        }
+    }
+    if rows == 0 {
+        return Ok(None);
+    }
+    let out = acc
+        .into_iter()
+        .map(|(off, (sum, n, fmin, ftmax))| {
+            let avg = |i: usize| (n[i] > 0).then(|| r1(sum[i] / n[i] as f64));
+            serde_json::json!({
+                "offset_sec": off, "bucket_secs": bucket,
+                "fps": avg(0), "frametime_ms": avg(1), "cpu_pct": avg(2), "gpu_pct": avg(3),
+                "ram_mb": avg(4), "vram_mb": avg(5), "cpu_mhz": avg(6), "cpu_temp": avg(7), "cpu_w": avg(8),
+                "gpu_mhz": avg(9), "gpu_mem_mhz": avg(10), "gpu_temp": avg(11), "gpu_w": avg(12),
+                "fps_min": fmin.is_finite().then(|| r1(fmin)), "frametime_max_ms": (ftmax > 0.0).then(|| r1(ftmax)),
+            })
+        })
+        .collect();
+    Ok(Some((out, rows, files.len())))
+}
+
 pub const MIN_CLAMPED_ROWS: u64 = 50;
 
 /// Apply `Hist::robust_fps` to a log's statistics. Too few frames to judge
@@ -596,7 +691,7 @@ pub fn is_roblox_log(file_stem: &str) -> bool {
 pub fn analyze_file(path: &Path, f: &Filter) -> Result<FileStats> {
     let file = std::fs::File::open(path).with_context(|| format!("opening {}", path.display()))?;
     let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("").to_lowercase();
-    let mut st = analyze_opts(std::io::BufReader::new(file), f, None, is_roblox_log(&stem));
+    let mut st = analyze_opts(std::io::BufReader::new(file), f, None, f.clamp_roblox && is_roblox_log(&stem));
     if let Some(sp) = summary_path(path) {
         if let Some((p1, p01, _)) = std::fs::read_to_string(&sp).ok().and_then(|t| parse_summary(&t)) {
             let (a, from_a) = pick_low(p1, st.p1_low_fps, f);
@@ -1007,7 +1102,7 @@ pub fn ingest(db: &Db, cfg: &Config) -> Result<IngestReport> {
                             continue;
                         }
                         let file = std::fs::File::open(&p)?;
-                        let ss = analyze_opts(std::io::BufReader::new(file), &filter, Some((w0, w1)), roblox_log);
+                        let ss = analyze_opts(std::io::BufReader::new(file), &filter, Some((w0, w1)), roblox_log && filter.clamp_roblox);
                         if ss.rows == 0 {
                             continue;
                         }
@@ -1351,7 +1446,7 @@ fps,frametime,cpu_load,cpu_power,gpu_load,cpu_temp,gpu_temp,gpu_core_clock,gpu_m
 
     #[test]
     fn summary_lows_respect_loading_filter() {
-        let on = Filter { enabled: true, min_fps: 10.0, max_ft_ms: 250.0, trim_secs: 0.0 };
+        let on = Filter { enabled: true, min_fps: 10.0, max_ft_ms: 250.0, trim_secs: 0.0, clamp_roblox: true };
         let off = Filter { enabled: false, ..on };
         assert_eq!(pick_low(Some(5.0), Some(98.0), &on), (Some(98.0), false));
         assert_eq!(pick_low(Some(91.24), Some(98.0), &on), (Some(91.2), true));
@@ -1391,7 +1486,7 @@ fps,frametime,cpu_load,cpu_power,gpu_load,cpu_temp,gpu_temp,gpu_core_clock,gpu_m
             let fps = if i < 50 { 5.0 } else { 100.0 + (i % 100) as f64 };
             rows.push((fps, 1000.0 / fps));
         }
-        let f = Filter { enabled: true, min_fps: 10.0, max_ft_ms: 250.0, trim_secs: 10.0 };
+        let f = Filter { enabled: true, min_fps: 10.0, max_ft_ms: 250.0, trim_secs: 10.0, clamp_roblox: true };
         let st = analyze(std::io::Cursor::new(log(&rows)), &f);
         assert_eq!(st.rows, 400);
         assert!((st.duration_secs - 39.9).abs() < 0.01);
@@ -1512,7 +1607,7 @@ fps,frametime,cpu_load,cpu_power,gpu_load,cpu_temp,gpu_temp,gpu_core_clock,gpu_m
 
     #[test]
     fn clamped_log_stats_need_enough_frames() {
-        let f = Filter { enabled: true, min_fps: 10.0, max_ft_ms: 250.0, trim_secs: 0.0 };
+        let f = Filter { enabled: true, min_fps: 10.0, max_ft_ms: 250.0, trim_secs: 0.0, clamp_roblox: true };
         let few = "fps,frametime,elapsed\n900,1.1,0\n240,4.2,100000000\n240,4.2,200000000\n";
         let st = analyze_opts(std::io::Cursor::new(few), &f, None, true);
         assert_eq!(st.avg_fps, None, "a handful of rows never overrides live sampling");
@@ -1622,4 +1717,38 @@ fps,frametime,cpu_load,cpu_power,gpu_load,cpu_temp,gpu_temp,gpu_core_clock,gpu_m
         assert_eq!(kv.get("output_folder").map(String::as_str), Some("/home/u/mangohud"));
         assert!(kv.contains_key("fps"));
     }
+
+    #[test]
+    fn unfiltered_timeline_keeps_every_row() {
+        let db = crate::db::test_db();
+        let dir = std::env::temp_dir().join(format!("pbt-unf-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = dir.join("game_2026-12-12_20-00-00.csv");
+        // 10 rows a second for 4 s: a loading stall (5 FPS) in second 2.
+        let mut csv = String::from("fps,frametime,gpu_load,elapsed\n");
+        for i in 0..40 {
+            let fps = if (20..30).contains(&i) { 5.0 } else { 120.0 };
+            csv += &format!("{fps},{},50,{}\n", 1000.0 / fps, i * 100_000_000i64);
+        }
+        std::fs::write(&p, csv).unwrap();
+        db.conn
+            .execute(
+                "INSERT INTO mango_files(path, session_id, status, started_at, ended_at) VALUES (?1, 'a1', 'ingested', 1000, 1004)",
+                [p.to_string_lossy()],
+            )
+            .unwrap();
+        let (rows, n, files) = unfiltered_timeline(&db, "a1", 1000, 1010).unwrap().unwrap();
+        assert_eq!((n, files), (40, 1));
+        assert_eq!(rows.len(), 4);
+        assert_eq!(rows[2]["fps"], 5.0, "the stall is kept");
+        assert_eq!(rows[2]["frametime_max_ms"], 200.0);
+        assert_eq!(rows[0]["fps"], 120.0);
+        assert_eq!(rows[0]["bucket_secs"], 1);
+        // Outside the session window: nothing.
+        assert!(unfiltered_timeline(&db, "a1", 2000, 3000).unwrap().is_none());
+        // Log gone: nothing.
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert!(unfiltered_timeline(&db, "a1", 1000, 1010).unwrap().is_none());
+    }
+
 }

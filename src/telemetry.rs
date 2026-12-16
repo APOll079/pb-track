@@ -328,13 +328,15 @@ pub fn delete(db: &Db, sid: &str) -> Result<()> {
     db.conn.execute("DELETE FROM session_perf WHERE session_id = ?1", [sid])?;
     db.conn.execute("DELETE FROM session_env WHERE session_id = ?1", [sid])?;
     db.conn.execute("DELETE FROM mango_slices WHERE session_id = ?1", [sid])?;
+    db.conn.execute("DELETE FROM session_meta WHERE session_id = ?1", [sid])?;
+    db.conn.execute("DELETE FROM mc_content WHERE session_id = ?1", [sid])?;
     Ok(())
 }
 
 /// Drop telemetry whose session no longer exists (deleted, too short, purged).
 pub fn prune_orphans(db: &Db) -> Result<usize> {
     let mut n = 0;
-    for t in ["telemetry", "session_perf", "session_env"] {
+    for t in ["telemetry", "session_perf", "session_env", "session_meta", "mc_content"] {
         n += db.conn.execute(
             &format!(
                 "DELETE FROM {t} WHERE

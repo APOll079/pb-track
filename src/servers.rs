@@ -40,7 +40,10 @@ pub struct ServerInfo {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum McEvent {
-    Join { host: String, port: u16 },
+    /// Joined a multiplayer server (`realm`: through Minecraft Realms).
+    Join { host: String, port: u16, realm: bool },
+    /// A singleplayer world opened (the integrated server); the name once known.
+    World(Option<String>),
     Leave,
 }
 
@@ -63,10 +66,28 @@ pub fn mc_line(line: &str) -> Option<McEvent> {
         if host.is_empty() || host.contains(' ') || host.len() > 253 {
             return None;
         }
-        return Some(McEvent::Join { host: host.to_string(), port });
+        // Realms joins are logged from the "Realms-connect-task" thread.
+        let realm = line[..i].to_ascii_lowercase().contains("realms");
+        return Some(McEvent::Join { host: host.to_string(), port, realm });
     }
-    const LEAVE: &[&str] =
-        &["]: Stopping!", "]: Lost connection", "]: Starting integrated minecraft server", "]: Client disconnected"];
+    // The integrated server: `Preparing level "New World"` names the world folder.
+    if let Some(i) = line.find("]: Preparing level \"") {
+        let rest = &line[i + "]: Preparing level \"".len()..];
+        let name = rest.rsplit_once('"').map(|(n, _)| n).unwrap_or(rest).trim();
+        if !name.is_empty() && name.len() <= 128 {
+            return Some(McEvent::World(Some(name.to_string())));
+        }
+    }
+    if line.contains("]: Starting integrated minecraft server") {
+        return Some(McEvent::World(None));
+    }
+    const LEAVE: &[&str] = &[
+        "]: Stopping!",
+        "]: Lost connection",
+        "]: Client disconnected",
+        "]: Stopping singleplayer server",
+        "]: Stopping server",
+    ];
     if LEAVE.iter().any(|m| line.contains(m)) {
         return Some(McEvent::Leave);
     }
@@ -92,15 +113,289 @@ pub fn mc_server(host: &str, port: u16) -> ServerInfo {
     ServerInfo { id, label, kind: "minecraft", addr }
 }
 
-/// Fold log lines into the current server (None = menus / singleplayer).
+/// A singleplayer world (its save folder name), or one not named yet.
+pub fn mc_world(name: Option<&str>) -> ServerInfo {
+    match name {
+        Some(n) => ServerInfo { id: format!("world:{}", n.to_lowercase()), label: n.to_string(), kind: "world", addr: None },
+        None => ServerInfo { id: "world:".into(), label: "Singleplayer world".into(), kind: "world", addr: None },
+    }
+}
+
+/// Minecraft Realms. The address changes between joins, so all Realms time is
+/// kept under one entry; no lookups are sent to it.
+pub fn mc_realm() -> ServerInfo {
+    ServerInfo { id: "realm".into(), label: "Minecraft Realm".into(), kind: "realm", addr: None }
+}
+
+/// The Minecraft host[:port] behind a "mc:" server key, for a status ping.
+pub fn mc_status_target(info: &ServerInfo) -> Option<(String, u16)> {
+    if info.kind != "minecraft" {
+        return None;
+    }
+    let (h, p) = match info.id.rsplit_once(':') {
+        Some((h, p)) if !h.contains(':') => (h.to_string(), p.parse().ok()?),
+        _ => (info.id.clone(), MC_DEFAULT_PORT),
+    };
+    Some((h, p))
+}
+
+/// Fold log lines into the current server (None = menus).
 pub fn mc_apply(cur: &mut Option<ServerInfo>, text: &str) {
     for line in text.lines() {
         match mc_line(line) {
-            Some(McEvent::Join { host, port }) => *cur = Some(mc_server(&host, port)),
+            Some(McEvent::Join { host, port, realm }) => *cur = Some(if realm { mc_realm() } else { mc_server(&host, port) }),
+            Some(McEvent::World(Some(n))) => *cur = Some(mc_world(Some(&n))),
+            // Already in a named world: the "Starting" line adds nothing.
+            Some(McEvent::World(None)) => {
+                if cur.as_ref().is_none_or(|c| c.kind != "world") {
+                    *cur = Some(mc_world(None));
+                }
+            }
             Some(McEvent::Leave) => *cur = None,
             None => {}
         }
     }
+}
+
+// ------------------------------------------------------------------ Minecraft server status (MOTD)
+
+/// What a Minecraft server says about itself in the server list.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct McStatus {
+    pub motd: Option<String>,
+    pub version: Option<String>,
+    pub players: Option<String>,
+}
+
+fn put_varint(out: &mut Vec<u8>, v: i32) {
+    let mut u = v as u32;
+    loop {
+        if u & !0x7f == 0 {
+            out.push(u as u8);
+            return;
+        }
+        out.push((u as u8 & 0x7f) | 0x80);
+        u >>= 7;
+    }
+}
+
+fn read_varint(r: &mut impl Read) -> Option<i32> {
+    let mut v: u32 = 0;
+    for i in 0..5 {
+        let mut b = [0u8; 1];
+        r.read_exact(&mut b).ok()?;
+        v |= ((b[0] & 0x7f) as u32) << (7 * i);
+        if b[0] & 0x80 == 0 {
+            return Some(v as i32);
+        }
+    }
+    None
+}
+
+/// Handshake (next state: status) followed by a status request.
+pub fn mc_status_request(host: &str, port: u16) -> Vec<u8> {
+    let mut body = Vec::new();
+    put_varint(&mut body, 0x00); // handshake
+    put_varint(&mut body, -1); // protocol: "any" for a status ping
+    put_varint(&mut body, host.len() as i32);
+    body.extend_from_slice(host.as_bytes());
+    body.extend_from_slice(&port.to_be_bytes());
+    put_varint(&mut body, 1); // next state: status
+    let mut out = Vec::new();
+    put_varint(&mut out, body.len() as i32);
+    out.extend(body);
+    out.extend_from_slice(&[0x01, 0x00]); // status request
+    out
+}
+
+/// Flatten a chat component (string, {"text", "extra"} or a list) to plain text.
+fn chat_text(v: &serde_json::Value, out: &mut String) {
+    match v {
+        serde_json::Value::String(s) => out.push_str(s),
+        serde_json::Value::Array(a) => a.iter().for_each(|x| chat_text(x, out)),
+        serde_json::Value::Object(o) => {
+            if let Some(t) = o.get("text") {
+                chat_text(t, out);
+            }
+            if let Some(e) = o.get("extra") {
+                chat_text(e, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Legacy `§x` formatting codes out; lines trimmed and joined with " · ".
+pub fn clean_motd(s: &str) -> String {
+    let mut plain = String::with_capacity(s.len());
+    let mut it = s.chars();
+    while let Some(c) = it.next() {
+        if c == '§' {
+            it.next();
+        } else if !c.is_control() || c == '\n' {
+            plain.push(c);
+        }
+    }
+    let lines: Vec<String> = plain.lines().map(|l| l.split_whitespace().collect::<Vec<_>>().join(" ")).filter(|l| !l.is_empty()).collect();
+    let joined = lines.join(" · ");
+    joined.chars().take(200).collect()
+}
+
+/// The JSON status response of a server list ping.
+pub fn parse_mc_status(json: &str) -> Option<McStatus> {
+    let v: serde_json::Value = serde_json::from_str(json).ok()?;
+    let mut raw = String::new();
+    if let Some(d) = v.get("description") {
+        chat_text(d, &mut raw);
+    }
+    let motd = Some(clean_motd(&raw)).filter(|m| !m.is_empty());
+    let version = v.pointer("/version/name").and_then(|x| x.as_str()).map(clean_motd).filter(|s| !s.is_empty());
+    let players = match (v.pointer("/players/online").and_then(|x| x.as_i64()), v.pointer("/players/max").and_then(|x| x.as_i64())) {
+        (Some(o), Some(m)) => Some(format!("{o}/{m}")),
+        _ => None,
+    };
+    Some(McStatus { motd, version, players })
+}
+
+/// Ask a Minecraft server for its status (the server list ping). Blocking: run
+/// it off the daemon's thread. Only the host and port are sent.
+pub fn mc_status(host: &str, port: u16, timeout: Duration) -> Option<McStatus> {
+    use std::io::Write;
+    use std::net::{TcpStream, ToSocketAddrs};
+    let addr = (host, port).to_socket_addrs().ok()?.next()?;
+    let mut s = TcpStream::connect_timeout(&addr, timeout).ok()?;
+    s.set_read_timeout(Some(timeout)).ok()?;
+    s.set_write_timeout(Some(timeout)).ok()?;
+    s.write_all(&mc_status_request(host, port)).ok()?;
+    let len = read_varint(&mut s)?;
+    if !(1..=1 << 20).contains(&len) {
+        return None;
+    }
+    let mut pkt = vec![0u8; len as usize];
+    s.read_exact(&mut pkt).ok()?;
+    let mut r = &pkt[..];
+    if read_varint(&mut r)? != 0 {
+        return None;
+    }
+    let n = read_varint(&mut r)?;
+    if n < 0 || n as usize > r.len() {
+        return None;
+    }
+    parse_mc_status(std::str::from_utf8(&r[..n as usize]).ok()?)
+}
+
+// ------------------------------------------------------------------ Minecraft instance content
+
+/// "sodium-fabric-0.5.11+mc1.21" → "Sodium"; "Xaeros_Minimap_24.2.0_Fabric_1.20.4" → "Xaeros Minimap".
+pub fn mod_name(file_stem: &str) -> String {
+    const LOADERS: &[&str] = &["fabric", "forge", "neoforge", "quilt", "mc", "mod"];
+    let toks: Vec<&str> = file_stem.split(['-', '_', '+', ' ']).filter(|t| !t.is_empty()).collect();
+    let mut keep: Vec<String> = Vec::new();
+    for (i, t) in toks.iter().enumerate() {
+        let l = t.to_ascii_lowercase();
+        let versiony = l.starts_with(|c: char| c.is_ascii_digit())
+            || (l.starts_with('v') && l[1..].starts_with(|c: char| c.is_ascii_digit()))
+            || (l.starts_with("mc") && l[2..].starts_with(|c: char| c.is_ascii_digit()))
+            || (i > 0 && LOADERS.contains(&l.as_str()));
+        if versiony {
+            break;
+        }
+        keep.push(match l.as_str() {
+            "api" | "ui" | "hud" | "fps" | "lib" => l.to_uppercase(),
+            _ => {
+                let mut c = t.chars();
+                c.next().map(|f| f.to_uppercase().collect::<String>() + c.as_str()).unwrap_or_default()
+            }
+        });
+    }
+    if keep.is_empty() {
+        file_stem.to_string()
+    } else {
+        keep.join(" ")
+    }
+}
+
+fn pack_name(entry: &str) -> Option<String> {
+    let e = entry.trim().trim_matches('"');
+    let n = e.strip_prefix("file/")?;
+    let n = n.strip_suffix(".zip").unwrap_or(n).trim();
+    (!n.is_empty()).then(|| n.to_string())
+}
+
+/// Enabled resource packs from options.txt (`resourcePacks:["vanilla","file/Faithful.zip"]`).
+/// Built-in packs (vanilla, mod resources) are left out.
+pub fn resource_packs(options_txt: &str) -> Vec<String> {
+    let Some(line) = options_txt.lines().find(|l| l.starts_with("resourcePacks:")) else { return vec![] };
+    let list = &line["resourcePacks:".len()..];
+    match serde_json::from_str::<Vec<String>>(list) {
+        Ok(v) => v.iter().filter_map(|e| pack_name(e)).collect(),
+        Err(_) => list.trim_matches(['[', ']']).split(',').filter_map(pack_name).collect(),
+    }
+}
+
+/// The shader pack in use (Iris `config/iris.properties`, OptiFine `optionsshaders.txt`).
+pub fn shader_pack(iris: Option<&str>, optifine: Option<&str>) -> Option<String> {
+    let get = |text: &str, key: &str| {
+        text.lines().find_map(|l| l.strip_prefix(key).map(|v| v.trim().replace("\\:", ":").replace("\\ ", " ")))
+    };
+    let clean = |v: String| {
+        let v = v.strip_suffix(".zip").map(str::to_string).unwrap_or(v);
+        (!v.is_empty() && v != "OFF" && v != "(internal)").then_some(v)
+    };
+    if let Some(t) = iris {
+        let on = get(t, "enableShaders=").is_none_or(|v| v == "true");
+        if on {
+            if let Some(v) = get(t, "shaderPack=").and_then(clean) {
+                return Some(v);
+            }
+        }
+    }
+    optifine.and_then(|t| get(t, "shaderPack=")).and_then(clean)
+}
+
+/// Mods, resource packs and the shader pack of a Minecraft instance folder.
+pub fn mc_content(dir: &Path) -> Vec<(&'static str, String)> {
+    let mut out: Vec<(&'static str, String)> = Vec::new();
+    let mut seen = HashSet::new();
+    if let Ok(rd) = std::fs::read_dir(dir.join("mods")) {
+        let mut names: Vec<String> = rd
+            .flatten()
+            .filter_map(|e| {
+                let p = e.path();
+                (p.extension().and_then(|x| x.to_str()) == Some("jar")).then(|| p.file_stem()?.to_str().map(mod_name))?
+            })
+            .collect();
+        names.sort();
+        for n in names.into_iter().take(1000) {
+            if seen.insert(("mod", n.to_lowercase())) {
+                out.push(("mod", n));
+            }
+        }
+    }
+    if let Ok(t) = std::fs::read_to_string(dir.join("options.txt")) {
+        for n in resource_packs(&t) {
+            if seen.insert(("resourcepack", n.to_lowercase())) {
+                out.push(("resourcepack", n));
+            }
+        }
+    }
+    let iris = std::fs::read_to_string(dir.join("config").join("iris.properties")).ok();
+    let of = std::fs::read_to_string(dir.join("optionsshaders.txt")).ok();
+    if let Some(n) = shader_pack(iris.as_deref(), of.as_deref()) {
+        out.push(("shader", n));
+    }
+    out
+}
+
+/// Instance / profile folder name (Modrinth and Prism name it after the profile).
+pub fn instance_name(dir: &Path) -> Option<String> {
+    let mut d = dir;
+    // Prism: <instance>/.minecraft or <instance>/minecraft.
+    if matches!(d.file_name().and_then(|n| n.to_str()), Some(".minecraft" | "minecraft")) {
+        d = d.parent()?;
+    }
+    let n = d.file_name()?.to_str()?;
+    (!n.starts_with('.') && !n.is_empty()).then(|| n.to_string())
 }
 
 // ------------------------------------------------------------------ Source / GoldSrc
@@ -271,6 +566,12 @@ impl LogFollow {
             }
         }
     }
+}
+
+/// The game directory (cwd) of a Minecraft JVM.
+pub fn mc_instance_dir(pid: u32) -> Option<PathBuf> {
+    let cwd = std::fs::read_link(format!("/proc/{pid}/cwd")).ok()?;
+    ["options.txt", "logs", "mods"].iter().any(|f| cwd.join(f).exists()).then_some(cwd)
 }
 
 /// `<cwd>/logs/latest.log` of a Minecraft JVM.
@@ -554,10 +855,10 @@ mod tests {
     fn minecraft_log_lines() {
         // Fabric / vanilla layout.
         let fabric = "[18:01:02] [Render thread/INFO]: Connecting to Play.Example.org, 25565";
-        assert_eq!(mc_line(fabric), Some(McEvent::Join { host: "Play.Example.org".into(), port: 25565 }));
+        assert_eq!(mc_line(fabric), Some(McEvent::Join { host: "Play.Example.org".into(), port: 25565, realm: false }));
         // NeoForge layout.
         let neo = "[14Dec2026 18:01:02.345] [Render thread/INFO] [net.minecraft.client.gui.screens.ConnectScreen/]: Connecting to mc.example.net, 25570";
-        assert_eq!(mc_line(neo), Some(McEvent::Join { host: "mc.example.net".into(), port: 25570 }));
+        assert_eq!(mc_line(neo), Some(McEvent::Join { host: "mc.example.net".into(), port: 25570, realm: false }));
         // Not joins: a mod's connection manager, chat.
         assert_eq!(mc_line("[18:00:00] [Essential/INFO]: Connecting to Essential Connection Manager..."), None);
         assert_eq!(mc_line("[18:05:00] [Render thread/INFO]: [System] [CHAT] <Bob> ]: Connecting to evil, 1"), None);
@@ -565,8 +866,8 @@ mod tests {
         for l in [
             "[18:30:00] [Render thread/INFO]: Stopping!",
             "[18:30:00] [Render thread/INFO]: Lost connection to server",
-            "[14Dec2026 18:30:00.000] [Server thread/INFO] [net.minecraft.server.MinecraftServer/]: Starting integrated minecraft server version 1.21.1",
             "[18:30:00] [Render thread/INFO]: Disconnecting from server",
+            "[18:40:00] [Server thread/INFO]: Stopping singleplayer server as player logged out",
         ] {
             assert_eq!(mc_line(l), Some(McEvent::Leave), "{l}");
         }
@@ -583,6 +884,113 @@ mod tests {
         mc_apply(&mut cur, "[18:30:00] [Render thread/INFO]: Stopping!");
         assert_eq!(cur, None);
         assert_eq!(mc_server("203.0.113.9", 25565).addr, Some("203.0.113.9:25565".parse().unwrap()));
+    }
+
+    #[test]
+    fn minecraft_worlds_and_realms() {
+        let mut cur = None;
+        mc_apply(&mut cur, "[19:00:00] [Server thread/INFO]: Starting integrated minecraft server version 1.21.1\n");
+        assert_eq!(cur.as_ref().unwrap().label, "Singleplayer world");
+        mc_apply(&mut cur, "[19:00:01] [Server thread/INFO]: Preparing level \"Survival Island\"\n[19:00:02] [Server thread/INFO]: Starting integrated minecraft server version 1.21.1\n");
+        let w = cur.clone().unwrap();
+        assert_eq!((w.id.as_str(), w.label.as_str(), w.kind), ("world:survival island", "Survival Island", "world"));
+        mc_apply(&mut cur, "[19:30:00] [Server thread/INFO]: Stopping singleplayer server as player logged out\n");
+        assert_eq!(cur, None);
+        // Forge layout of the same world line.
+        assert_eq!(
+            mc_line("[14Dec2026 19:00:01.000] [Server thread/INFO] [net.minecraft.server.MinecraftServer/]: Preparing level \"World 2\""),
+            Some(McEvent::World(Some("World 2".into())))
+        );
+        // Realms.
+        let realm = "[20:00:00] [Realms-connect-task/INFO]: Connecting to 203.0.113.50, 25565";
+        assert_eq!(mc_line(realm), Some(McEvent::Join { host: "203.0.113.50".into(), port: 25565, realm: true }));
+        mc_apply(&mut cur, realm);
+        assert_eq!(cur.as_ref().unwrap().kind, "realm");
+        assert_eq!(cur.as_ref().unwrap().addr, None);
+        // Status targets: only real servers.
+        assert_eq!(mc_status_target(&mc_server("play.example.org", 25565)), Some(("play.example.org".into(), 25565)));
+        assert_eq!(mc_status_target(&mc_server("mc.example.net", 25570)), Some(("mc.example.net".into(), 25570)));
+        assert_eq!(mc_status_target(&mc_realm()), None);
+        assert_eq!(mc_status_target(&mc_world(Some("x"))), None);
+    }
+
+    #[test]
+    fn minecraft_status_ping() {
+        use std::io::Write;
+        let json = r#"{"version":{"name":"Paper 1.21.1","protocol":767},"players":{"max":100,"online":7},
+            "description":{"text":"","extra":[{"text":"§aExample","bold":true},{"text":" Network\n"},{"text":"  §7Survival  ·  Skyblock "}]}}"#;
+        assert_eq!(
+            parse_mc_status(json),
+            Some(McStatus { motd: Some("Example Network · Survival · Skyblock".into()), version: Some("Paper 1.21.1".into()), players: Some("7/100".into()) })
+        );
+        assert_eq!(parse_mc_status(r#"{"description":"§6Plain §lstring"}"#).unwrap().motd.as_deref(), Some("Plain string"));
+        assert_eq!(parse_mc_status(r#"{"description":""}"#).unwrap().motd, None);
+        assert_eq!(parse_mc_status("not json"), None);
+
+        // A fake server on loopback answers one ping.
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = l.local_addr().unwrap().port();
+        let srv = std::thread::spawn(move || {
+            let (mut c, _) = l.accept().unwrap();
+            let want = mc_status_request("127.0.0.1", port);
+            let mut got = vec![0u8; want.len()];
+            c.read_exact(&mut got).unwrap();
+            assert_eq!(got, want);
+            let body = r#"{"description":{"text":"Hello §cworld"}}"#.as_bytes();
+            let mut pkt = vec![0x00];
+            put_varint(&mut pkt, body.len() as i32);
+            pkt.extend_from_slice(body);
+            let mut out = Vec::new();
+            put_varint(&mut out, pkt.len() as i32);
+            out.extend(pkt);
+            c.write_all(&out).unwrap();
+        });
+        let st = mc_status("127.0.0.1", port, Duration::from_secs(2)).unwrap();
+        srv.join().unwrap();
+        assert_eq!(st.motd.as_deref(), Some("Hello world"));
+        // Nothing listening: no status, no hang.
+        let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+        assert_eq!(mc_status("127.0.0.1", closed, Duration::from_millis(500)), None);
+    }
+
+    #[test]
+    fn minecraft_content() {
+        assert_eq!(mod_name("sodium-fabric-0.5.11+mc1.21"), "Sodium");
+        assert_eq!(mod_name("fabric-api-0.92.0+1.20.1"), "Fabric API");
+        assert_eq!(mod_name("Xaeros_Minimap_24.2.0_Fabric_1.20.4"), "Xaeros Minimap");
+        assert_eq!(mod_name("iris-mc1.20.1-1.6.4"), "Iris");
+        assert_eq!(mod_name("modmenu-7.2.2"), "Modmenu");
+        assert_eq!(mod_name("1.20.1"), "1.20.1");
+        let opts = "version:3700\nresourcePacks:[\"vanilla\",\"fabric\",\"file/Faithful 32x.zip\",\"file/Fresh Animations\"]\nlang:en_us\n";
+        assert_eq!(resource_packs(opts), vec!["Faithful 32x".to_string(), "Fresh Animations".to_string()]);
+        assert!(resource_packs("lang:en_us").is_empty());
+        assert_eq!(shader_pack(Some("enableShaders=true\nshaderPack=ComplementaryReimagined_r5.zip\n"), None).as_deref(), Some("ComplementaryReimagined_r5"));
+        assert_eq!(shader_pack(Some("enableShaders=false\nshaderPack=X.zip\n"), None), None);
+        assert_eq!(shader_pack(None, Some("shaderPack=OFF\n")), None);
+        assert_eq!(shader_pack(None, Some("shaderPack=BSL_v8.zip\n")).as_deref(), Some("BSL_v8"));
+
+        let dir = std::env::temp_dir().join(format!("pbt-mcc-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let inst = dir.join("profiles").join("Example Pack");
+        std::fs::create_dir_all(inst.join("mods")).unwrap();
+        std::fs::create_dir_all(inst.join("config")).unwrap();
+        std::fs::write(inst.join("mods").join("sodium-fabric-0.5.11+mc1.21.jar"), b"").unwrap();
+        std::fs::write(inst.join("mods").join("lithium-fabric-0.12.jar.disabled"), b"").unwrap();
+        std::fs::write(inst.join("options.txt"), opts).unwrap();
+        std::fs::write(inst.join("config").join("iris.properties"), "shaderPack=BSL_v8.zip\n").unwrap();
+        let got = mc_content(&inst);
+        assert_eq!(
+            got,
+            vec![
+                ("mod", "Sodium".to_string()),
+                ("resourcepack", "Faithful 32x".to_string()),
+                ("resourcepack", "Fresh Animations".to_string()),
+                ("shader", "BSL_v8".to_string()),
+            ]
+        );
+        assert_eq!(instance_name(&inst).as_deref(), Some("Example Pack"));
+        assert_eq!(instance_name(&dir.join("x").join(".minecraft")).as_deref(), Some("x"));
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
