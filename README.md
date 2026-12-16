@@ -42,11 +42,10 @@ Use `./uninstall.sh [--purge]` to remove it.
 
 ## Baseline file
 
-Hours you played before installing pb-track (for example from RoPro) belong in `~/.config/pb-track/baseline.json`. The file is personal data and `.gitignore` keeps it out of the repo.
+Hours you played before installing pb-track (your historical baseline) belong in `~/.config/pb-track/baseline.json`. The file is personal data and `.gitignore` keeps it out of the repo. Baseline hours count toward totals (toggle *Include historical baseline* in the Library) but have no timestamps, so they never show up in the time-of-day, weekday or daily charts, and a game's first play shows as *Before December 12*. Existing files with `"source": "ropro_baseline"` keep working unchanged; the field can be left out.
 
 ```json
 {
-  "source": "ropro_baseline",
   "experiences": [
     { "name": "Some Game", "places": [{ "place_id": 123, "hours": 40 }] },
     { "name": "Republished Game",
@@ -123,6 +122,8 @@ FPS is never estimated. Without a source it is stored as `NULL` and shown as `�
 
 - **Every open minute counts.** There is no idle detection.
 - **Rejoins:** leaving and rejoining the same game within `hop_merge_secs` (default 90) continues the session.
+- **Roblox experiences:** leaving an experience (back to Sober's menu) or joining another place closes the experience session at once; the dashboard then shows *in the Sober menu* with its own timer. Rejoining the same canonical experience (any of its grouped places) within `hop_merge_secs` continues its session, but only if no other experience was played in between. Each experience gets its own live telemetry and its own slice of Sober's MangoHud log.
+- **Roblox FPS:** Sober renders far past its frame cap in menus and loading screens. For Roblox sessions a cap (e.g. 240) is detected from the frames, and averages, median and "high" never count bursts above it; without a cap, a thin tail of frames faster than 3× the median is ignored. A Sober log must really overlap a session (30 s, or a quarter of a short log) to be matched to it.
 - **Crashes:** a heartbeat is written every 30 s. After a crash, sessions close at their last heartbeat.
 - **Suspend:** wall clock is compared with the monotonic clock, so suspended time is never counted.
 - **Midnight:** sessions stay whole in the log (for example "23:40 to 01:15 on December 12–13"). For daily totals, streaks, clock and weekday charts and the heatmap, they are split at local midnight in `timezone` (default `Europe/Stockholm`).

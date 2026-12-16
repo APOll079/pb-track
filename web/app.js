@@ -188,7 +188,12 @@ async function pollLive() {
       const first = metricsSig === '';
       metricsSig = ms;
       // Visibility changed in another tab / from Settings: redraw what depends on it.
-      if (!first && !location.hash.startsWith('#/settings')) render();
+      if (!first && !location.hash.startsWith('#/settings')) {
+        // Open graphs are redrawn in place rather than wiped by a full render.
+        const open = $$('.sperf').filter((b) => b._t);
+        if (open.length) open.forEach(drawPerf);
+        else render();
+      }
     }
     if (savedMtime && l.daemon_config_mtime != null && l.daemon_config_mtime >= savedMtime) {
       savedMtime = null;
@@ -197,7 +202,7 @@ async function pollLive() {
   } catch {
     live = { running: false, items: [], offline: true };
   }
-  const sig = JSON.stringify(live.items.map((i) => [i.id, i.started_at, i.name, i.icon, i.banner, i.server?.key, i.server?.label])) + live.running;
+  const sig = JSON.stringify(live.items.map((i) => [i.id, i.started_at, i.name, i.icon, i.banner, i.in_menus, i.place_id, i.server?.key, i.server?.label])) + live.running;
   if (sig !== liveSig) {
     liveSig = sig;
     renderSideLive();
@@ -242,14 +247,14 @@ function heroHTML() {
     <div class="hero-in">
       <a href="${gameHref(main.id)}">${img(main.icon, 'art', main.name, mono(main.name))}</a>
       <div style="min-width:0">
-        <div class="eyebrow"><span class="dot live"></span>Live now${main.in_menus ? ' · in menus' : ''}</div>
+        <div class="eyebrow"><span class="dot live"></span>Live now${main.in_menus ? ' · in the Sober menu' : ''}</div>
         <h2><a href="${gameHref(main.id)}">${esc(main.name)}</a></h2>
         <div class="meta">${pill(main.launcher, main.runner)}${M('patch_badges') && main.runtime && main.runtime !== 'native' ? `<span class="tag" data-tip="Compatibility runtime">${esc(main.runtime)}</span>` : ''}${links.join('')}</div>
         ${main.server ? `<div class="srv-now"><span class="lbl">${main.server.kind === 'source' && main.server.label.endsWith('(local)') ? 'Map' : 'Server'}</span><b>${esc(main.server.label)}</b><span class="faint">for <span class="js-timer" data-start="${main.server.started_at}">${clock(nowSec() - main.server.started_at)}</span></span></div>` : ''}
         <div class="perf-strip" id="hero-perf">${perfStrip(main)}</div>
       </div>
       <div class="timer"><span class="js-timer" data-start="${main.started_at}">${clock(nowSec() - main.started_at)}</span>
-        <small>${main.in_menus ? 'Sober open' : 'this session'}</small></div>
+        <small>${main.in_menus ? (main.menu_since ? 'in the menu' : 'Sober open') : 'this session'}</small>${main.in_menus && main.menu_since && main.app_started_at ? `<small class="faint">Sober open <span class="js-timer" data-start="${main.app_started_at}">${clock(nowSec() - main.app_started_at)}</span></small>` : ''}</div>
     </div>
     ${others.length ? `<div class="hero-others">${others.map((o) => `<a class="chip" href="${gameHref(o.id)}">${img(o.icon, '', o.name, mono(o.name))}${esc(o.name)} <span class="faint js-timer" data-start="${o.started_at}"></span></a>`).join('')}</div>` : ''}
   </section>`;
@@ -379,6 +384,15 @@ async function render() {
 }
 const afterRender = {};
 window.addEventListener('hashchange', render);
+// A link to the page already shown fires no hashchange: render it anyway, so
+// every nav link and button responds on the first click.
+document.addEventListener('click', (e) => {
+  if (e.defaultPrevented || e.button !== 0 || e.metaKey || e.ctrlKey || e.shiftKey || e.altKey) return;
+  const a = e.target.closest('a[href^="#"]');
+  if (!a) return;
+  const norm = (h) => (h || '').replace(/^#\/?/, '');
+  if (norm(a.getAttribute('href')) === norm(location.hash)) { e.preventDefault(); render(); }
+});
 
 // ---------- overview ----------
 let insightsCache = null;
@@ -391,9 +405,9 @@ async function viewOverview() {
   const mp = s.most_played;
   const kpis = `<div class="kpis">
     <div class="kpi"><div class="k">${icon('clock')}Total playtime</div><div class="v">${hrsSplit(s.total_secs)}</div>
-      <div class="split" data-tip="<b>${esc(hrs(tracked))}</b> tracked · <b>${esc(hrs(base))}</b> RoPro baseline"><i style="width:${(tracked / total) * 100}%;background:var(--accent)"></i><i style="width:${(base / total) * 100}%;background:var(--raised-2)"></i></div>
-      <div class="s">${hrs(tracked)} tracked · ${hrs(base)} RoPro baseline</div></div>
-    <div class="kpi"><div class="k">${icon('layers')}Tracked live + backfill</div><div class="v">${hrsSplit(tracked)}</div><div class="s">${hrs(s.live_secs)} live · ${hrs(s.backfill_secs)} from logs</div></div>
+      <div class="split" data-tip="<b>${esc(hrs(tracked))}</b> tracked · <b>${esc(hrs(base))}</b> historical baseline (before tracking)"><i style="width:${(tracked / total) * 100}%;background:var(--accent)"></i><i style="width:${(base / total) * 100}%;background:var(--raised-2)"></i></div>
+      <div class="s">${hrs(tracked)} tracked · ${hrs(base)} baseline</div></div>
+    <div class="kpi"><div class="k">${icon('layers')}Tracked sessions</div><div class="v">${hrsSplit(tracked)}</div><div class="s">${hrs(s.live_secs)} live · ${hrs(s.backfill_secs)} from Sober logs</div></div>
     <div class="kpi"><div class="k">${icon('list')}Sessions played</div><div class="v">${nf.format(s.sessions)}</div><div class="s">avg ${dur(s.avg_secs)} per session</div></div>
     <div class="kpi"><div class="k">${icon('trophy')}Longest session</div><div class="v">${s.longest ? esc(dur(s.longest.secs)) : '—'}</div><div class="s">${s.longest ? `${esc(s.longest.game)} · ${esc(s.longest.date)}` : 'no sessions yet'}</div></div>
     <div class="kpi"><div class="k">${icon('flame')}Daily streak</div><div class="v">${s.streak_current}<small> day${s.streak_current === 1 ? '' : 's'}</small></div><div class="s">longest ${s.streak_longest} day${s.streak_longest === 1 ? '' : 's'}</div></div>
@@ -457,11 +471,11 @@ function libQuery() {
 
 async function viewLibrary() {
   libData = await api(libQuery());
-  return `<div class="page-head"><div><h1>Library</h1><div class="sub">${libData.games.length} games · ${hrs(libData.grand_total_secs)} ${prefs.get('baseline', true) ? 'including' : 'excluding'} RoPro baseline</div></div></div>
+  return `<div class="page-head"><div><h1>Library</h1><div class="sub">${libData.games.length} games · ${hrs(libData.grand_total_secs)} ${prefs.get('baseline', true) ? 'including' : 'excluding'} historical baseline</div></div></div>
     <div class="toolbar">
       <div class="seg" id="lib-view"><button data-v="grid" class="${prefs.get('libView', 'grid') === 'grid' ? 'on' : ''}">${icon('grid')}Cards</button><button data-v="table" class="${prefs.get('libView', 'grid') === 'table' ? 'on' : ''}">${icon('list')}Table</button></div>
       <label class="toggle"><input type="checkbox" id="lib-rollup" ${prefs.get('rollup', false) ? 'checked' : ''}><span class="sw"></span>Roll up Roblox experiences</label>
-      <label class="toggle"><input type="checkbox" id="lib-baseline" ${prefs.get('baseline', true) ? 'checked' : ''}><span class="sw"></span>Include RoPro baseline</label>
+      <label class="toggle"><input type="checkbox" id="lib-baseline" ${prefs.get('baseline', true) ? 'checked' : ''}><span class="sw"></span>Include historical baseline</label>
       <span class="grow"></span>
       <input class="field" id="lib-q" placeholder="Filter games…" value="${esc(prefs.get('libQ', ''))}" style="width:200px">
       <select class="field" id="lib-sort">${[['total', 'Most played'], ['last', 'Recently played'], ['sessions', 'Most sessions'], ['fps', 'Highest avg FPS'], ['name', 'Name']].map(([v, l]) => `<option value="${v}" ${prefs.get('libSort', 'total') === v ? 'selected' : ''}>${l}</option>`).join('')}</select>
@@ -473,7 +487,7 @@ function sortedGames() {
   const q = prefs.get('libQ', '').toLowerCase();
   const sort = prefs.get('libSort', 'total');
   const dir = prefs.get('libDir', -1);
-  const key = { total: (g) => g.total_secs, last: (g) => g.last_played || 0, sessions: (g) => g.sessions, name: (g) => g.name.toLowerCase(), avg: (g) => g.avg_secs, fps: (g) => g.avg_fps ?? -1, share: (g) => g.share, source: (g) => g.launcher }[sort] || ((g) => g.total_secs);
+  const key = { total: (g) => g.total_secs, last: (g) => g.last_played || 0, first: (g) => g.first_played || 0, sessions: (g) => g.sessions, name: (g) => g.name.toLowerCase(), avg: (g) => g.avg_secs, fps: (g) => g.avg_fps ?? -1, share: (g) => g.share, source: (g) => g.launcher }[sort] || ((g) => g.total_secs);
   const gs = libData.games.filter((g) => !q || g.name.toLowerCase().includes(q));
   const ranked = new Map([...libData.games].sort((a, b) => b.total_secs - a.total_secs).map((g, i) => [g.id, i + 1]));
   const asc = sort === 'name' || sort === 'source';
@@ -493,7 +507,7 @@ function artButtons(g) {
 
 function libBody() {
   const { gs, ranked } = sortedGames();
-  if (!gs.length) return '<div class="card empty"><b>No games yet</b>Play something, import the baseline or run a backfill.</div>';
+  if (!gs.length) return '<div class="card empty"><b>No games yet</b>Play something, import your historical baseline or read past Sober logs (<code>pb-track backfill</code>).</div>';
   if (prefs.get('libView', 'grid') === 'grid') {
     return `<div class="lib-grid">${gs.map((g) => {
       const col = lc(g.launcher);
@@ -504,21 +518,22 @@ function libBody() {
         <div class="body"><a class="title" href="${gameHref(g.id)}" ${g.kind === 'rollup' ? 'data-unroll="1"' : ''}>${esc(g.name)}</a>
           <div class="row">${pill(g.launcher, g.runner)}<span>${(g.share * 100).toFixed(1)}% of total</span></div>
           <div class="share" style="--pc:${col}"><i style="width:${Math.max(1, g.share * 100)}%"></i></div>
-          <div class="row"><span>${sub}${M('avg_fps') && g.avg_fps != null ? ` · <span class="fps-tag" data-tip="Average FPS over sessions with FPS data">${fmtFps(g.avg_fps)} FPS</span>` : ''}</span><span>${g.last_played_label ? esc(g.last_played_label) : (g.baseline_secs ? 'RoPro baseline' : '')}</span></div>
-          <div class="foot">${link}${g.baseline_secs && g.tracked_secs ? `<span class="tag" data-tip="${esc(hrs(g.baseline_secs))} RoPro baseline + ${esc(hrs(g.tracked_secs))} tracked">+${hrs(g.tracked_secs)} tracked</span>` : ''}</div>
+          <div class="row"><span>${sub}${M('avg_fps') && g.avg_fps != null ? ` · <span class="fps-tag" data-tip="Average FPS over sessions with FPS data">${fmtFps(g.avg_fps)} FPS</span>` : ''}</span><span data-tip="First played ${esc(g.first_played_label || '')}">${g.last_played_label ? esc(g.last_played_label) : esc(g.first_played_label || '')}</span></div>
+          <div class="foot">${link}${g.baseline_secs && g.tracked_secs ? `<span class="tag" data-tip="${esc(hrs(g.baseline_secs))} baseline + ${esc(hrs(g.tracked_secs))} tracked">+${hrs(g.tracked_secs)} tracked</span>` : ''}</div>
         </div></article>`;
     }).join('')}</div>`;
   }
   const sort = prefs.get('libSort', 'total');
   const dirNow = (['name', 'source'].includes(sort) ? -1 : 1) * prefs.get('libDir', -1);
   const th = (k, l, r = false) => `<th class="sortable ${r ? 'r' : ''}" data-sort="${k}">${l}${sort === k ? `<span class="arr">${dirNow < 0 ? '↓' : '↑'}</span>` : ''}</th>`;
-  return `<div class="card" style="overflow:auto"><table class="tbl"><thead><tr><th class="r">#</th>${th('name', 'Game')}${th('source', 'Source')}${th('total', 'Total', true)}${th('share', 'Share')}${th('sessions', 'Sessions', true)}${th('avg', 'Avg session', true)}${th('fps', 'Avg FPS', true)}${th('last', 'Last played')}<th></th></tr></thead><tbody>
+  return `<div class="card" style="overflow:auto"><table class="tbl"><thead><tr><th class="r">#</th>${th('name', 'Game')}${th('source', 'Source')}${th('total', 'Total', true)}${th('share', 'Share')}${th('sessions', 'Sessions', true)}${th('avg', 'Avg session', true)}${th('fps', 'Avg FPS', true)}${th('first', 'First played')}${th('last', 'Last played')}<th></th></tr></thead><tbody>
     ${gs.map((g) => `<tr><td class="r faint">${ranked.get(g.id)}</td>
       <td><a class="gname" href="${gameHref(g.id)}" ${g.kind === 'rollup' ? 'data-unroll="1"' : ''}>${img(g.icon, 'icon-img', '', mono(g.name))}<b>${esc(g.name)}</b></a></td>
       <td>${pill(g.launcher, g.runner)}</td><td class="r"><b>${hrs(g.total_secs)}</b></td>
       <td><div class="share" style="--pc:${lc(g.launcher)}"><i style="width:${Math.max(1, g.share * 100)}%"></i></div></td>
       <td class="r">${nf.format(g.sessions)}</td><td class="r">${g.sessions ? dur(g.avg_secs) : '—'}</td><td class="r">${fmtFps(g.avg_fps)}</td>
-      <td class="muted">${esc(g.last_played_label || (g.baseline_secs ? 'baseline' : '—'))}</td>
+      <td class="muted">${esc(g.first_played_label || '—')}</td>
+      <td class="muted">${esc(g.last_played_label || (g.baseline_secs ? 'Baseline only' : '—'))}</td>
       <td class="r">${g.roblox_url && g.kind !== 'rollup' ? ext(g.roblox_url, 'Roblox') : artButtons(g)}</td></tr>`).join('')}
   </tbody></table></div>`;
 }
@@ -582,8 +597,8 @@ async function viewGame(id) {
         <div class="links">${links.join('')}${artButtons(g)}</div></div></div>
         ${img(g.banner, 'wide', '', mono(g.name, true))}</div></section>
     <div class="stat-row">
-      ${stat('Total playtime', hrsSplit(g.total_secs), g.baseline_secs ? `${hrs(g.baseline_secs)} RoPro baseline` : '')}
-      ${stat('Tracked', hrsSplit(g.tracked_secs), 'live + backfill')}
+      ${stat('Total playtime', hrsSplit(g.total_secs), g.baseline_secs ? `${hrs(g.baseline_secs)} historical baseline` : '')}
+      ${stat('Tracked', hrsSplit(g.tracked_secs), 'live + from Sober logs')}
       ${stat('Sessions', nf.format(g.sessions))}
       ${stat('Average session', g.sessions ? esc(dur(g.avg_secs)) : '—')}
       ${stat('Longest session', g.longest_secs ? esc(dur(g.longest_secs)) : '—')}
@@ -600,10 +615,9 @@ async function viewGame(id) {
     <div class="card chart-card" style="margin-top:12px"><div class="ch-head"><div><h3>Last 30 days</h3></div></div>${stackedChart(ins.stacked.daily, ins.launchers, [])}</div>
     <div class="card chart-card" style="margin-top:12px"><div class="ch-head"><div><h3>Activity</h3></div></div>${heatmap(ins.heatmap)}</div></div>
     <div class="section"><div class="section-head"><h2>Sessions</h2><span class="hint">${sess.length} session${sess.length === 1 ? '' : 's'}</span></div>
-      ${sess.length ? sessionGroups(sess) : '<div class="card empty"><b>No timestamped sessions</b>Only RoPro baseline time so far.</div>'}</div>`;
+      ${sess.length ? sessionGroups(sess) : '<div class="card empty"><b>No timestamped sessions</b>Only historical baseline time so far (from before tracking began).</div>'}</div>`;
 }
 afterRender.game = () => {
-  bindSessionActions(main);
   $('#srv-track')?.addEventListener('change', async (e) => {
     const c = e.currentTarget;
     try {
@@ -769,28 +783,34 @@ afterRender.sessions = () => {
   ['#f-game', '#f-launcher', '#f-from', '#f-to'].forEach((s) => $(s).addEventListener('change', apply));
   $('#f-clear').addEventListener('click', () => { prefs.set('sessF', { game: '', launcher: '', from: '', to: '' }); render(); });
   $('#sess-body').addEventListener('click', async (e) => {
-    if (e.target.closest('#sess-more')) { await fetchSessions(false); drawSessions(); }
+    const b = e.target.closest('#sess-more');
+    if (!b || b.disabled) return;
+    b.disabled = true;
+    try { await fetchSessions(false); drawSessions(); } catch (err) { toast(err.message, true); b.disabled = false; }
   });
-  bindSessionActions($('#sess-body'));
 };
 
-function bindSessionActions(root) {
-  root.addEventListener('click', async (e) => {
-    const pb = e.target.closest('[data-perf]');
-    if (pb) { togglePerf(pb.closest('.srow'), pb.dataset.perf, pb); return; }
-    const d = e.target.closest('[data-del]');
-    const s = e.target.closest('[data-split]');
-    if (d) {
-      if (!confirm('Delete this session? This can’t be undone (but backups are kept weekly).')) return;
-      try { await api(`/api/sessions/${encodeURIComponent(d.dataset.del)}`, { method: 'DELETE' }); toast('Session deleted'); render(); } catch (err) { toast(err.message, true); }
-    }
-    if (s) {
-      const at = prompt('Split at what local time? (24-hour HH:MM)');
-      if (!at) return;
-      try { await post(`/api/sessions/${encodeURIComponent(s.dataset.split)}/split`, { at }); toast('Session split in two'); render(); } catch (err) { toast(err.message, true); }
-    }
-  });
-}
+// Session row actions (Sessions page and game pages): one listener on the
+// document, installed once. Per-render listeners on long-lived elements piled
+// up, so a single click toggled a graph open and straight shut again.
+document.addEventListener('click', async (e) => {
+  const pb = e.target.closest('[data-perf]');
+  if (pb) { e.preventDefault(); togglePerf(pb.closest('.srow'), pb.dataset.perf, pb); return; }
+  const d = e.target.closest('[data-del]');
+  if (d) {
+    if (d.disabled || !confirm('Delete this session? This can’t be undone (but backups are kept weekly).')) return;
+    d.disabled = true;
+    try { await api(`/api/sessions/${encodeURIComponent(d.dataset.del)}`, { method: 'DELETE' }); perfCache.delete(d.dataset.del); toast('Session deleted'); render(); } catch (err) { toast(err.message, true); d.disabled = false; }
+    return;
+  }
+  const s = e.target.closest('[data-split]');
+  if (s && !s.disabled) {
+    const at = prompt('Split at what local time? (24-hour HH:MM)');
+    if (!at) return;
+    s.disabled = true;
+    try { await post(`/api/sessions/${encodeURIComponent(s.dataset.split)}/split`, { at }); perfCache.clear(); toast('Session split in two'); render(); } catch (err) { toast(err.message, true); s.disabled = false; }
+  }
+});
 
 // ---------- session telemetry ----------
 const SERIES_ALL = [
@@ -808,19 +828,51 @@ const SERIES_DEFAULT_OFF = ['frametime_ms', 'gpu_temp', 'cpu_temp'];
 let SERIES = SERIES_ALL;
 const perfOff = () => prefs.get('perfOff2', SERIES_DEFAULT_OFF);
 
+// Telemetry by session id, kept in memory. A finished session never changes;
+// a live one is fetched again after a few seconds.
+const perfCache = new Map();
+const PERF_LIVE_TTL = 5000;
+let perfSeq = 0;
+
+async function loadPerf(id) {
+  const c = perfCache.get(id);
+  if (c && (!c.t.open || Date.now() - c.at < PERF_LIVE_TTL)) return c.t;
+  const t = await api(`/api/sessions/${encodeURIComponent(id)}/telemetry`);
+  perfCache.set(id, { t, at: Date.now() });
+  return t;
+}
+
+/** Open / close a session's performance graph. It opens at once (cached data,
+ *  or a loading state); a response that arrives after the graph was closed,
+ *  toggled again or navigated away from is ignored. */
 async function togglePerf(row, id, btn) {
+  if (!row) return;
   const next = row.nextElementSibling;
-  if (next && next.classList.contains('sperf')) { next.remove(); btn.classList.remove('on'); return; }
+  if (next && next.classList.contains('sperf')) {
+    next._seq = -1;
+    next.remove();
+    btn.classList.remove('on');
+    btn.setAttribute('aria-expanded', 'false');
+    return;
+  }
   btn.classList.add('on');
+  btn.setAttribute('aria-expanded', 'true');
   const box = document.createElement('div');
   box.className = 'sperf';
-  box.innerHTML = '<div class="faint" style="padding:14px 16px">Loading telemetry…</div>';
+  box.dataset.sid = id;
+  const seq = ++perfSeq;
+  box._seq = seq;
+  const cached = perfCache.get(id);
   row.after(box);
+  if (cached) { box._t = cached.t; drawPerf(box); } else box.innerHTML = '<div class="perf-loading"><span class="spin"></span>Loading telemetry…</div>';
   try {
-    const t = await api(`/api/sessions/${encodeURIComponent(id)}/telemetry`);
-    box._t = t;
-    drawPerf(box);
-  } catch (err) { box.innerHTML = `<div class="faint" style="padding:14px 16px">${esc(err.message)}</div>`; }
+    const t = await loadPerf(id);
+    if (box._seq !== seq || !box.isConnected) return; // closed, reopened or navigated away
+    if (box._t !== t) { box._t = t; drawPerf(box); }
+  } catch (err) {
+    if (box._seq !== seq || !box.isConnected) return;
+    if (!box._t) box.innerHTML = `<div class="faint" style="padding:14px 16px">${esc(err.message)}</div>`;
+  }
 }
 
 function niceMax(v) {
@@ -900,15 +952,24 @@ function perfChart(t, off) {
     mb: niceMax(Math.max(maxOf('ram_mb'), maxOf('vram_mb'), t.perf?.vram_total_mb && !off.includes('vram_mb') ? t.perf.vram_total_mb : 0)),
   };
   const W = 1000, H = 220;
-  const x = (r) => ((r.offset_sec + r.bucket_secs / 2) / dur) * W;
+  // Positions always span the whole session (0 … dur), whatever the number of
+  // buckets, and are clamped into the drawing area.
+  const X = (sec) => Math.min(W, Math.max(0, (sec / dur) * W));
+  const Y = (v, axis) => H - (Math.min(Math.max(v, 0), scale[axis]) / scale[axis]) * H;
+  // Few buckets (a short session, or one with long gaps): draw each bucket as a
+  // flat step over the time it covers, so a single point is still a visible line
+  // and nothing is squeezed into the middle of the chart.
+  const steps = rows.length < 60;
   const lines = on.map((sr) => {
     let d = '', prev = null;
     for (const r of rows) {
       const v = r[sr.k];
-      if (v == null) { prev = null; continue; }
+      if (v == null || !Number.isFinite(v)) { prev = null; continue; }
       const gap = prev && r.offset_sec - (prev.offset_sec + prev.bucket_secs) > Math.max(prev.bucket_secs, r.bucket_secs) * 2;
-      const y = H - (Math.min(v, scale[sr.axis]) / scale[sr.axis]) * H;
-      d += `${!prev || gap ? 'M' : 'L'}${x(r).toFixed(1)},${y.toFixed(1)}`;
+      const y = Y(v, sr.axis).toFixed(1);
+      const cmd = !prev || gap ? 'M' : 'L';
+      if (steps) d += `${cmd}${X(r.offset_sec).toFixed(1)},${y}L${X(r.offset_sec + r.bucket_secs).toFixed(1)},${y}`;
+      else d += `${cmd}${X(r.offset_sec + r.bucket_secs / 2).toFixed(1)},${y}`;
       prev = r;
     }
     const area = sr.k === 'fps' ? `<path d="${d}" fill="none" stroke="${sr.color}" stroke-opacity=".18" stroke-width="7" vector-effect="non-scaling-stroke" stroke-linejoin="round"/>` : '';
@@ -1267,7 +1328,7 @@ function drawPalette() {
 function runPalette(it) {
   if (!it) return;
   closePalette();
-  if (it.go) location.hash = it.go;
+  if (it.go) { if (location.hash === it.go) render(); else location.hash = it.go; }
   else if (it.url && it.same) location.href = it.url;
   else if (it.url) window.open(it.url, '_blank', 'noopener,noreferrer');
 }

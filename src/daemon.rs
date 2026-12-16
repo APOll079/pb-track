@@ -122,6 +122,9 @@ struct Experience {
 }
 
 type Resolved = (u64, Result<(u64, String, Option<u64>)>);
+/// One sampled game: its key, the session ids its samples feed (with their
+/// start times), its runtime, and whether it is Sober.
+type GroupIds = (String, Vec<(String, i64)>, Option<String>, bool);
 
 struct Daemon {
     cfg: Config,
@@ -131,6 +134,8 @@ struct Daemon {
     tail: LogTail,
     active: HashMap<String, Active>,
     exp: Option<Experience>,
+    /// Sober is open but no experience is (back in the menu / lobby) since then.
+    menu_since: Option<i64>,
     last_flush: i64,
     started_at: i64,
     pending: HashSet<u64>,
@@ -368,8 +373,11 @@ impl Daemon {
             if let Some(e) = self.exp.as_mut() {
                 e.last_seen = now;
             }
-        } else if self.exp.is_some() {
-            self.end_experience(None);
+        } else {
+            if self.exp.is_some() {
+                self.end_experience(None);
+            }
+            self.menu_since = None;
         }
 
         self.tail.ensure_watches();
@@ -503,14 +511,21 @@ impl Daemon {
             );
             if key == "roblox" {
                 self.end_experience(Some(end));
+                self.menu_since = None;
             }
         }
     }
 
+    /// Close the experience session (leave, return to menu, another place joined,
+    /// Sober closed). Its telemetry track is flushed and closed with it, so the
+    /// next experience starts a track of its own.
     fn end_experience(&mut self, at: Option<i64>) {
         if let Some(e) = self.exp.take() {
             let end = at.unwrap_or(e.last_seen);
             self.state_dirty = true;
+            if self.active.contains_key("roblox") {
+                self.menu_since = Some(end);
+            }
             self.finish_track(&format!("r{}", e.id));
             log_err(self.db.end_rsession(e.id, end, self.cfg.min_session_secs), "end roblox session");
             self.drop_track_if_gone(&format!("r{}", e.id));
@@ -710,6 +725,8 @@ impl Daemon {
         }
         let at = now();
         let sample_secs = self.cfg.telemetry.sample_secs as i64;
+        // Bound now, so a just-joined experience gets this very sample.
+        let mut bound: HashMap<String, Vec<(String, i64)>> = self.active.keys().map(|k| (k.clone(), self.track_ids(k))).collect();
         let sampler = self.sampler.get_or_insert_with(|| {
             Sampler::new(
                 self.cfg.telemetry.gpu_index,
@@ -721,20 +738,17 @@ impl Daemon {
         let mut keys: Vec<&String> = self.active.keys().collect();
         keys.sort();
         let mut groups = Vec::new();
-        let mut sids: Vec<(String, Vec<(String, i64)>, Option<String>)> = Vec::new();
+        let mut sids: Vec<GroupIds> = Vec::new();
         for k in keys {
             let a = &self.active[k];
             let shown = self.cfg.display_name_t(k, &a.raw_name, a.title.as_deref()).to_lowercase();
             let mut names = vec![shown.replace(' ', ""), shown];
             let mut stems = a.stems.clone();
-            let mut ids = vec![(format!("a{}", a.session_id), a.started_at)];
+            let ids = bound.remove(k.as_str()).unwrap_or_default();
             let roblox = k == "roblox";
             if roblox {
                 names = vec!["roblox".into()];
                 stems = vec![];
-                if let Some(e) = &self.exp {
-                    ids.push((format!("r{}", e.id), e.started_at));
-                }
             }
             // MangoHud names logs after the process (Minecraft: java_*.csv).
             for x in mango::extra_stems(k) {
@@ -742,24 +756,21 @@ impl Daemon {
                     stems.push(x.to_string());
                 }
             }
-            // The server session gets the same samples as its game.
-            if let Some(c) = self.companions.get(k) {
-                ids.push((format!("s{}", c.id), c.started_at));
-            }
             groups.push(Group { pids: &a.pids, exclude: &self.scanner.stub_pids, stems, names, roblox, started_at: a.started_at });
-            sids.push((k.clone(), ids, a.runtime.clone()));
+            sids.push((k.clone(), ids, a.runtime.clone(), roblox));
         }
         let samples = sampler.sample(&groups);
         drop(groups);
         let mango_sys = std::mem::take(&mut sampler.last_sys);
-        for (gi, ((key, ids, runtime), s)) in sids.into_iter().zip(samples).enumerate() {
+        for (gi, ((key, ids, runtime, roblox), s)) in sids.into_iter().zip(samples).enumerate() {
             let mut avg = None;
             let mut p1 = None;
             for (sid, started) in &ids {
-                let t = self
-                    .tracks
-                    .entry(sid.clone())
-                    .or_insert_with(|| Track::open(&self.db, sid.clone(), *started, sample_secs));
+                let t = self.tracks.entry(sid.clone()).or_insert_with(|| {
+                    let mut t = Track::open(&self.db, sid.clone(), *started, sample_secs);
+                    t.set_clamp(roblox);
+                    t
+                });
                 t.add(at, &s);
                 if sid.starts_with('a') || avg.is_none() {
                     let sum = t.summary();
@@ -815,6 +826,24 @@ impl Daemon {
         self.write_state(true);
     }
 
+    /// The sessions one sample of a running game feeds: the game's own session,
+    /// for Sober the experience being played right now (none in the menu), and
+    /// the server the game is on. A newly joined experience gets the next sample.
+    fn track_ids(&self, key: &str) -> Vec<(String, i64)> {
+        let Some(a) = self.active.get(key) else { return vec![] };
+        let mut ids = vec![(format!("a{}", a.session_id), a.started_at)];
+        if key == "roblox" {
+            if let Some(e) = &self.exp {
+                ids.push((format!("r{}", e.id), e.started_at));
+            }
+        }
+        // The server session gets the same samples as its game.
+        if let Some(c) = self.companions.get(key) {
+            ids.push((format!("s{}", c.id), c.started_at));
+        }
+        ids
+    }
+
     fn refresh_exp_meta(&mut self) {
         let Some(e) = self.exp.as_mut() else { return };
         if let Ok(Some(g)) = self.db.roblox_game(e.game_id) {
@@ -846,9 +875,11 @@ impl Daemon {
             log_err(self.db.upsert_game("roblox", "Roblox (Sober)", "roblox", "sober", "roblox", None, now), "record roblox");
             self.open_app_session("roblox", "Roblox (Sober)", Kind::Roblox, "roblox", None, now);
         }
-        let since = self.merge_since(now);
-        let (id, started_at, resumed) = match self.db.recent_ended_rsession(gid, since) {
-            Ok(Some((id, start))) if self.cfg.hop_merge_secs > 0 => {
+        self.menu_since = None;
+        // Rejoining the same canonical experience within hop_merge_secs continues
+        // its session, but only if nothing else was played in between.
+        let (id, started_at, resumed) = match self.hop_target(gid, now) {
+            Some((id, start)) => {
                 log_err(self.db.reopen_rsession(id, now), "reopen roblox session");
                 (id, start, true)
             }
@@ -880,12 +911,60 @@ impl Daemon {
         }
     }
 
+    /// The ended experience session a join of canonical game `gid` continues:
+    /// the last one that ended (of any game), within the hop window, of this game.
+    fn hop_target(&self, gid: i64, now: i64) -> Option<(i64, i64)> {
+        if self.cfg.hop_merge_secs <= 0 {
+            return None;
+        }
+        match self.db.last_ended_rsession(self.merge_since(now)) {
+            Ok(Some((id, g, start))) if g == gid => Some((id, start)),
+            _ => None,
+        }
+    }
+
+    /// The open experience turned out to belong to canonical game `gid` (its
+    /// universe arrived, or a name lookup merged placeholders). When that is the
+    /// game of the session that just ended, a sub-place hop inside one canonical
+    /// experience: continue that session instead of keeping two.
+    fn rebind_experience(&mut self, gid: i64, now: i64) {
+        let Some(e) = self.exp.as_ref() else { return };
+        if e.game_id == gid {
+            return;
+        }
+        let (cur, cur_start) = (e.id, e.started_at);
+        let target = self.hop_target(gid, cur_start.min(now));
+        if let Some(e) = self.exp.as_mut() {
+            e.game_id = gid;
+        }
+        if let Some((old, start)) = target {
+            if old != cur {
+                let sid = format!("r{cur}");
+                self.finish_track(&sid);
+                log_err(self.db.discard_rsession(cur), "discard roblox session");
+                log_err(telemetry::delete(&self.db, &sid), "telemetry cleanup");
+                self.env_stage.remove(&sid);
+                log_err(self.db.reopen_rsession(old, now), "reopen roblox session");
+                if let Some(e) = self.exp.as_mut() {
+                    e.id = old;
+                    e.started_at = start;
+                }
+                eprintln!("pb-track: same Roblox experience as before, continuing its session");
+            }
+        }
+        self.refresh_exp_meta();
+        self.state_dirty = true;
+    }
+
     fn handle_log_events(&mut self, evs: Vec<LogEvent>) {
         if evs.is_empty() {
             return;
         }
         self.check_suspend();
-        let now = now();
+        self.handle_log_events_at(evs, now());
+    }
+
+    fn handle_log_events_at(&mut self, evs: Vec<LogEvent>, now: i64) {
         let mut changed = false;
         for ev in evs {
             match ev {
@@ -905,10 +984,8 @@ impl Daemon {
                         e.universe_id = Some(universe_id);
                         let p = e.place_id;
                         log_err(self.db.set_rsession_universe(p, universe_id), "set universe");
-                        if let Some(g) = log_err(self.db.ensure_game_for_place(p, Some(universe_id), None), "map universe") {
-                            if let Some(e) = self.exp.as_mut() {
-                                e.game_id = g;
-                            }
+                        if let Some(g) = log_err(self.db.adopt_universe(p, universe_id), "map universe") {
+                            self.rebind_experience(g, now);
                         }
                     }
                 }
@@ -948,9 +1025,21 @@ impl Daemon {
         match r {
             Ok((universe, name, root)) => {
                 if let Some(gid) = log_err(self.db.apply_resolution(place_id, universe, &name, root), "store resolution") {
-                    if let Some(e) = self.exp.as_mut().filter(|e| e.place_id == place_id) {
-                        e.universe_id = Some(universe);
-                        e.game_id = gid;
+                    let open = match self.exp.as_mut().filter(|e| e.place_id == place_id) {
+                        Some(e) => {
+                            e.universe_id = Some(universe);
+                            true
+                        }
+                        None => false,
+                    };
+                    if open {
+                        self.rebind_experience(gid, now());
+                    }
+                    // A merge of placeholder games can remove the one the open session pointed at.
+                    if let Some(e) = self.exp.as_mut() {
+                        if let Ok(Some(g)) = self.db.game_for_place(e.place_id) {
+                            e.game_id = g;
+                        }
                     }
                     self.refresh_exp_meta();
                     eprintln!("pb-track: place {place_id} is \"{name}\"");
@@ -988,6 +1077,13 @@ impl Daemon {
     fn write_state(&mut self, running: bool) {
         self.state_dirty = false;
         self.last_state = Instant::now();
+        let st = self.live_state(running);
+        if let Err(e) = st.write() {
+            eprintln!("pb-track: cannot write state file: {e}");
+        }
+    }
+
+    fn live_state(&self, running: bool) -> LiveState {
         let mut games: Vec<LiveGame> = self
             .active
             .iter()
@@ -1012,7 +1108,7 @@ impl Daemon {
             })
             .collect();
         games.sort_by_key(|g| g.started_at);
-        let st = LiveState {
+        LiveState {
             pid: std::process::id(),
             started_at: self.started_at,
             updated_at: now(),
@@ -1036,12 +1132,10 @@ impl Daemon {
                     ..p.clone()
                 }),
             }),
+            roblox_menu_since: if self.exp.is_none() && self.active.contains_key("roblox") { self.menu_since } else { None },
             sober_log: self.tail.current().map(|p| p.display().to_string()),
             web_url: self.web_url.clone(),
             gpu_name: self.sampler.as_ref().and_then(|s| s.gpu_name()),
-        };
-        if let Err(e) = st.write() {
-            eprintln!("pb-track: cannot write state file: {e}");
         }
     }
 
@@ -1106,6 +1200,7 @@ pub async fn run() -> Result<()> {
         tail,
         active: HashMap::new(),
         exp: None,
+        menu_since: None,
         last_flush: start,
         started_at: start,
         pending: HashSet::new(),
@@ -1231,5 +1326,220 @@ fn carry_stub_aliases(db: &Db, cfg: &Config) {
                 eprintln!("pb-track: {tr} is now also called \"{a}\"");
             }
         }
+    }
+}
+
+#[cfg(test)]
+impl Daemon {
+    /// A daemon on an in-memory database: no web server, no /proc scan, no network.
+    fn for_test(db: Db) -> Daemon {
+        let (ntx, _nrx) = mpsc::unbounded_channel();
+        let (rtx, _rrx) = mpsc::unbounded_channel::<Resolved>();
+        let (stx, _srx) = mpsc::unbounded_channel::<(String, Option<String>)>();
+        let start = 1_000_000;
+        Daemon {
+            cfg_mtime: None,
+            cfg: Config::default(),
+            db,
+            scanner: Scanner::new(),
+            tail: LogTail::new(vec![], ntx),
+            active: HashMap::new(),
+            exp: None,
+            menu_since: None,
+            last_flush: start,
+            started_at: start,
+            pending: HashSet::new(),
+            failed: HashMap::new(),
+            resolve_tx: rtx,
+            http: None,
+            last_wall: start,
+            last_mono: Instant::now(),
+            merge_barrier: 0,
+            last_media: start,
+            last_backup_check: start,
+            web_url: None,
+            sampler: None,
+            tracks: HashMap::new(),
+            live_perf: HashMap::new(),
+            merges: HashMap::new(),
+            last_merges: 0,
+            recorded: HashSet::new(),
+            last_ingest: start,
+            last_state: Instant::now(),
+            state_dirty: false,
+            env_stage: HashMap::new(),
+            companions: HashMap::new(),
+            watches: HashMap::new(),
+            last_server_probe: Instant::now(),
+            name_tx: stx,
+            names_asked: HashSet::new(),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::telemetry::Sample;
+
+    const T0: i64 = 1_000_000;
+
+    fn join(place: u64) -> LogEvent {
+        LogEvent::Join { place_id: place, universe_id: None }
+    }
+
+    /// One telemetry sample for whatever Sober is feeding right now (as `sample()` does).
+    fn feed(d: &mut Daemon, at: i64, fps: f64) {
+        for (sid, started) in d.track_ids("roblox") {
+            let t = d.tracks.entry(sid.clone()).or_insert_with(|| {
+                let mut t = Track::open(&d.db, sid.clone(), started, 2);
+                t.set_clamp(true);
+                t
+            });
+            t.add(at, &Sample { fps: Some(fps), ..Default::default() });
+        }
+    }
+
+    fn rsession(d: &Daemon, id: i64) -> (i64, Option<i64>) {
+        d.db.conn
+            .query_row("SELECT started_at, ended_at FROM roblox_sessions WHERE id = ?1", [id], |r| Ok((r.get(0)?, r.get(1)?)))
+            .unwrap()
+    }
+
+    fn count_rsessions(d: &Daemon) -> i64 {
+        d.db.conn.query_row("SELECT COUNT(*) FROM roblox_sessions", [], |r| r.get(0)).unwrap()
+    }
+
+    /// "LGBTQ+ Vibe" (places 100 and 101, universe 9000) and "Other Game" (200, universe 9100).
+    fn daemon() -> Daemon {
+        let d = Daemon::for_test(crate::db::test_db());
+        let vibe = d.db.ensure_game_for_place(100, Some(9000), Some("LGBTQ+ Vibe")).unwrap();
+        d.db.map_place(101, vibe).unwrap();
+        d.db.ensure_game_for_place(200, Some(9100), Some("Other Game")).unwrap();
+        d
+    }
+
+    #[test]
+    fn experience_a_menu_experience_b() {
+        let mut d = daemon();
+        d.handle_log_events_at(vec![join(100)], T0);
+        let a = d.exp.as_ref().unwrap().id;
+        assert!(d.active.contains_key("roblox"), "a join implies Sober is open");
+        feed(&mut d, T0 + 10, 240.0);
+        assert!(d.tracks.contains_key(&format!("r{a}")));
+
+        // Back to the Sober menu: A closes at once and its telemetry is flushed.
+        d.handle_log_events_at(vec![LogEvent::Leave], T0 + 300);
+        assert!(d.exp.is_none());
+        assert_eq!(rsession(&d, a), (T0, Some(T0 + 300)));
+        assert!(!d.tracks.contains_key(&format!("r{a}")), "A's track is closed");
+        let stored: Option<f64> = d.db.conn
+            .query_row("SELECT avg_fps FROM session_perf WHERE session_id = ?1", [format!("r{a}")], |r| r.get(0))
+            .unwrap();
+        assert_eq!(stored, Some(240.0));
+        let st = d.live_state(true);
+        assert!(st.roblox.is_none(), "no stale experience while in the menu");
+        assert_eq!(st.roblox_menu_since, Some(T0 + 300));
+        assert_eq!(d.track_ids("roblox").len(), 1, "menu samples feed only Sober's own session");
+
+        // Experience B: a new session, shown live right away, and fed by the next sample.
+        d.handle_log_events_at(vec![join(200)], T0 + 330);
+        let b = d.exp.as_ref().unwrap().id;
+        assert_ne!(a, b);
+        let st = d.live_state(true);
+        let live = st.roblox.as_ref().unwrap();
+        assert_eq!((live.place_id, live.started_at), (200, T0 + 330));
+        assert_eq!(live.name.as_deref(), Some("Other Game"));
+        assert_eq!(st.roblox_menu_since, None);
+        let ids: Vec<String> = d.track_ids("roblox").into_iter().map(|x| x.0).collect();
+        assert!(ids.contains(&format!("r{b}")) && !ids.contains(&format!("r{a}")), "{ids:?}");
+        feed(&mut d, T0 + 340, 144.0);
+        assert_eq!(d.tracks[&format!("r{b}")].summary().avg_fps, Some(144.0));
+        assert_eq!(rsession(&d, a).1, Some(T0 + 300), "A is untouched");
+    }
+
+    #[test]
+    fn joining_another_place_without_leaving_switches() {
+        let mut d = daemon();
+        d.handle_log_events_at(vec![join(100)], T0);
+        let a = d.exp.as_ref().unwrap().id;
+        d.handle_log_events_at(vec![join(200)], T0 + 200);
+        let b = d.exp.as_ref().unwrap().id;
+        assert_ne!(a, b);
+        assert_eq!(rsession(&d, a).1, Some(T0 + 200), "A closed when B was joined");
+        assert_eq!(d.exp.as_ref().unwrap().started_at, T0 + 200);
+    }
+
+    #[test]
+    fn hop_merge_only_within_the_same_canonical_experience() {
+        // Same canonical game (another place of LGBTQ+ Vibe) within hop_merge_secs: one session.
+        let mut d = daemon();
+        d.handle_log_events_at(vec![join(100)], T0);
+        let a = d.exp.as_ref().unwrap().id;
+        d.handle_log_events_at(vec![LogEvent::Leave], T0 + 300);
+        d.handle_log_events_at(vec![join(101)], T0 + 330);
+        assert_eq!(d.exp.as_ref().unwrap().id, a, "server hop continues the session");
+        assert_eq!(d.exp.as_ref().unwrap().started_at, T0);
+        assert_eq!(rsession(&d, a), (T0, None));
+        assert_eq!(count_rsessions(&d), 1);
+
+        // Another game in between: A is never reopened across it.
+        let mut d = daemon();
+        d.handle_log_events_at(vec![join(100)], T0);
+        let a = d.exp.as_ref().unwrap().id;
+        d.handle_log_events_at(vec![LogEvent::Leave], T0 + 300);
+        d.handle_log_events_at(vec![join(200)], T0 + 310);
+        d.handle_log_events_at(vec![LogEvent::Leave], T0 + 400);
+        d.handle_log_events_at(vec![join(100)], T0 + 420);
+        let again = d.exp.as_ref().unwrap();
+        assert_ne!(again.id, a, "B was played in between");
+        assert_eq!(again.started_at, T0 + 420);
+        assert_eq!(rsession(&d, a), (T0, Some(T0 + 300)));
+
+        // Same game, but after the hop window: a new session.
+        let mut d = daemon();
+        d.handle_log_events_at(vec![join(100)], T0);
+        let a = d.exp.as_ref().unwrap().id;
+        d.handle_log_events_at(vec![LogEvent::Leave], T0 + 300);
+        d.handle_log_events_at(vec![join(100)], T0 + 300 + d.cfg.hop_merge_secs + 1);
+        assert_ne!(d.exp.as_ref().unwrap().id, a);
+    }
+
+    #[test]
+    fn unknown_sub_place_rejoins_its_experience_once_its_universe_is_known() {
+        let mut d = daemon();
+        d.handle_log_events_at(vec![join(100)], T0);
+        let a = d.exp.as_ref().unwrap().id;
+        feed(&mut d, T0 + 10, 240.0);
+        d.handle_log_events_at(vec![LogEvent::Leave], T0 + 300);
+        // Place 555 is new: a placeholder game until the log names its universe.
+        d.handle_log_events_at(vec![join(555)], T0 + 320);
+        let tmp = d.exp.as_ref().unwrap().id;
+        assert_ne!(tmp, a);
+        feed(&mut d, T0 + 322, 240.0);
+        d.handle_log_events_at(vec![LogEvent::Universe { place_id: Some(555), universe_id: 9000 }], T0 + 325);
+        let e = d.exp.as_ref().unwrap();
+        assert_eq!(e.id, a, "same canonical experience: its session continues");
+        assert_eq!(e.started_at, T0);
+        assert_eq!(e.game_id, d.db.game_for_place(100).unwrap().unwrap());
+        assert_eq!(count_rsessions(&d), 1);
+        assert!(!d.tracks.contains_key(&format!("r{tmp}")), "the placeholder's telemetry is dropped");
+        assert!(d.track_ids("roblox").iter().any(|x| x.0 == format!("r{a}")));
+        // A universe of a different game never merges.
+        d.handle_log_events_at(vec![LogEvent::Leave], T0 + 400);
+        d.handle_log_events_at(vec![join(777)], T0 + 410);
+        d.handle_log_events_at(vec![LogEvent::Universe { place_id: Some(777), universe_id: 9100 }], T0 + 412);
+        assert_ne!(d.exp.as_ref().unwrap().id, a);
+    }
+
+    #[test]
+    fn closing_sober_ends_the_experience_and_the_menu() {
+        let mut d = daemon();
+        d.handle_log_events_at(vec![join(100)], T0);
+        let a = d.exp.as_ref().unwrap().id;
+        d.end_game("roblox", Some(T0 + 120));
+        assert!(d.exp.is_none());
+        assert_eq!(rsession(&d, a).1, Some(T0 + 120));
+        assert_eq!(d.live_state(true).roblox_menu_since, None);
     }
 }

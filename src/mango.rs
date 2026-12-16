@@ -253,6 +253,98 @@ impl Hist {
     pub fn count(&self) -> u64 {
         self.n
     }
+    fn val(&self, i: usize) -> f64 {
+        i as f64 * self.step
+    }
+
+    /// A frame-rate limiter (Roblox's 60/144/240 cap, VSync) shows up as a tall
+    /// peak at the top of the distribution. Returns that cap when at least 35% of
+    /// frames sit within ±2% of one value in the upper half and fewer than 10%
+    /// run more than 5% faster. Needs a few dozen frames to say anything.
+    pub fn detect_cap(&self) -> Option<f64> {
+        if self.n < 30 {
+            return None;
+        }
+        let med = self.q(0.5)?;
+        let top = self.q(0.999)?;
+        let mut cum = Vec::with_capacity(self.bins.len() + 1);
+        cum.push(0u64);
+        for &c in &self.bins {
+            cum.push(cum.last().unwrap() + c as u64);
+        }
+        let idx = |v: f64| ((v / self.step).round().max(0.0) as usize).min(self.bins.len());
+        let between = |lo: f64, hi: f64| cum[idx(hi).min(self.bins.len() - 1) + 1] - cum[idx(lo)];
+        let mut best = (0u64, 0.0f64);
+        let mut c = (med * 0.98).floor().max(1.0);
+        while c <= top * 1.02 + 1.0 {
+            let n = between(c * 0.98, c * 1.02);
+            if n > best.0 {
+                best = (n, c);
+            }
+            c += 1.0;
+        }
+        let (near, c) = best;
+        if c < 20.0 || (near as f64) < self.n as f64 * 0.35 {
+            return None;
+        }
+        // The cap is the most common value of the peak (to 0.1 FPS).
+        let (lo, hi) = (idx(c * 0.98), idx(c * 1.02).min(self.bins.len() - 1));
+        let peak = (lo..=hi).max_by_key(|&i| self.bins[i]).map(|i| self.val(i)).unwrap_or(c);
+        let above = self.n - cum[idx(peak * 1.05).min(self.bins.len() - 1) + 1].min(self.n);
+        ((above as f64) < self.n as f64 * 0.10).then_some((peak * 10.0).round() / 10.0)
+    }
+
+    /// Mean with every value above `cap` counted as `cap`.
+    pub fn mean_clamped(&self, cap: f64) -> Option<f64> {
+        (self.n > 0).then(|| {
+            let s: f64 = self.bins.iter().enumerate().map(|(i, &c)| self.val(i).min(cap) * c as f64).sum();
+            s / self.n as f64
+        })
+    }
+
+    /// Mean and quantile of the values at or below `limit` only.
+    fn below(&self, limit: f64) -> Hist {
+        let mut h = Hist { bins: vec![0; self.bins.len()], step: self.step, n: 0 };
+        for (i, &c) in self.bins.iter().enumerate() {
+            if self.val(i) <= limit && c > 0 {
+                h.bins[i] = c;
+                h.n += c as u64;
+            }
+        }
+        h
+    }
+
+    /// FPS statistics that brief unthrottled bursts cannot inflate (used for
+    /// Roblox / Sober, which renders far past its cap in menus and while loading):
+    /// - with a frame cap, values above it count as the cap;
+    /// - without one, a thin tail (< 5% of frames) faster than 3× the median is dropped.
+    ///
+    /// Returns (avg, median, high = p99, max), or None when nothing needs correcting.
+    pub fn robust_fps(&self) -> Option<(f64, f64, f64, f64)> {
+        if let Some(cap) = self.detect_cap() {
+            let max = self.q(1.0)?;
+            if max <= cap * 1.02 {
+                return None; // no bursts
+            }
+            return Some((
+                r1(self.mean_clamped(cap)?),
+                r1(self.q(0.5)?.min(cap)),
+                r1(self.q(0.99)?.min(cap)),
+                r1(cap),
+            ));
+        }
+        if self.n < 30 {
+            return None;
+        }
+        let limit = self.q(0.5)? * 3.0;
+        let kept = self.below(limit);
+        let dropped = self.n - kept.n;
+        if dropped == 0 || (dropped as f64) >= self.n as f64 * 0.05 {
+            return None;
+        }
+        Some((r1(kept.mean_clamped(f64::MAX)?), r1(kept.q(0.5)?), r1(kept.q(0.99)?), r1(kept.q(1.0)?)))
+    }
+
     /// Value at quantile q (0..1).
     pub fn q(&self, q: f64) -> Option<f64> {
         if self.n == 0 {
@@ -333,6 +425,7 @@ fn row_hw(r: &Row) -> [Option<f64>; 12] {
 
 /// Read a whole log: filter stalls and trim the edges, then compute statistics.
 /// Rows are streamed; memory use does not depend on the log's length.
+#[cfg(test)]
 pub fn analyze(text_reader: impl BufRead, f: &Filter) -> FileStats {
     analyze_window(text_reader, f, None)
 }
@@ -340,7 +433,14 @@ pub fn analyze(text_reader: impl BufRead, f: &Filter) -> FileStats {
 /// Like `analyze`, restricted to rows whose time since the log's first row is
 /// inside `window` (seconds), e.g. the part of a log played on one server.
 /// Edge trimming still applies to the log's own start and end only.
+#[cfg(test)]
 pub fn analyze_window(text_reader: impl BufRead, f: &Filter, window: Option<(f64, f64)>) -> FileStats {
+    analyze_opts(text_reader, f, window, false)
+}
+
+/// `analyze_window`, optionally with frame-cap / burst clamping (`Hist::robust_fps`)
+/// for games like Roblox whose logs contain unthrottled menu and loading bursts.
+pub fn analyze_opts(text_reader: impl BufRead, f: &Filter, window: Option<(f64, f64)>, clamp: bool) -> FileStats {
     // Pass 1 needs the log's total duration to trim the end, so rows are kept
     // as compact (t, fps, ft) triples plus running hardware sums (hardware is not trimmed).
     let mut cols: Option<Cols> = None;
@@ -460,12 +560,43 @@ pub fn analyze_window(text_reader: impl BufRead, f: &Filter, window: Option<(f64
             out.hw.insert(name.to_string(), (a, r1(m)));
         }
     }
+    if clamp {
+        clamp_stats(&mut out, &fps_h);
+    }
     out
+}
+
+/// Frames a Roblox log needs before its averages are trusted over live sampling.
+pub const MIN_CLAMPED_ROWS: u64 = 50;
+
+/// Apply `Hist::robust_fps` to a log's statistics. Too few frames to judge
+/// (a log that barely overlaps, or a few loading seconds) keep no FPS averages,
+/// so live sampling's values are not overwritten by a handful of rows.
+fn clamp_stats(out: &mut FileStats, fps_h: &Hist) {
+    if fps_h.count() < MIN_CLAMPED_ROWS {
+        out.avg_fps = None;
+        out.median_fps = None;
+        out.high_fps = None;
+        out.max_fps = None;
+        return;
+    }
+    if let Some((avg, med, high, max)) = fps_h.robust_fps() {
+        out.avg_fps = Some(avg);
+        out.median_fps = Some(med);
+        out.high_fps = Some(high);
+        out.max_fps = Some(max);
+    }
+}
+
+/// Logs written by Sober / Roblox get frame-cap clamping.
+pub fn is_roblox_log(file_stem: &str) -> bool {
+    extra_stems("roblox").iter().any(|s| stem_matches(file_stem, s))
 }
 
 pub fn analyze_file(path: &Path, f: &Filter) -> Result<FileStats> {
     let file = std::fs::File::open(path).with_context(|| format!("opening {}", path.display()))?;
-    let mut st = analyze(std::io::BufReader::new(file), f);
+    let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("").to_lowercase();
+    let mut st = analyze_opts(std::io::BufReader::new(file), f, None, is_roblox_log(&stem));
     if let Some(sp) = summary_path(path) {
         if let Some((p1, p01, _)) = std::fs::read_to_string(&sp).ok().and_then(|t| parse_summary(&t)) {
             let (a, from_a) = pick_low(p1, st.p1_low_fps, f);
@@ -809,7 +940,8 @@ pub fn ingest(db: &Db, cfg: &Config) -> Result<IngestReport> {
             let end = mtime;
             let start = name_time(&stem).filter(|s| *s <= end).unwrap_or(end - st.duration_secs.round() as i64);
             // The session of a game whose executable names this log, overlapping it the most.
-            let mut best: Option<(i64, i64, bool)> = None; // id, overlap, open
+            let mut best: Option<(i64, i64, bool, String)> = None; // id, overlap, open, game
+            let roblox_log = is_roblox_log(&stem);
             for (id, key, s0, s1) in candidate_sessions(db, start - 120, end + 120)? {
                 let canon = merges.get(&key).cloned().unwrap_or(key.clone());
                 let stems = match stems_cache.get(&canon) {
@@ -829,17 +961,24 @@ pub fn ingest(db: &Db, cfg: &Config) -> Result<IngestReport> {
                     continue;
                 }
                 let e1 = s1.unwrap_or(now);
-                let overlap = (e1.min(end) - s0.max(start)).max(0) + 1;
-                if best.is_none_or(|b| overlap > b.1) {
-                    best = Some((id, overlap, s1.is_none()));
+                let real = e1.min(end) - s0.max(start);
+                // A Sober log must really overlap its Roblox session (at least 30 s,
+                // or a quarter of a short log): a log from an earlier Sober run that
+                // ended just before this session began is not this session's.
+                if roblox_log && real < 30.min(((end - start) / 4).max(1)) {
+                    continue;
+                }
+                let overlap = real.max(0) + 1;
+                if best.as_ref().is_none_or(|b| overlap > b.1) {
+                    best = Some((id, overlap, s1.is_none(), canon.clone()));
                 }
             }
             let stats_json = serde_json::to_string(&st)?;
             match best {
-                Some((_, _, true)) => {
+                Some((_, _, true, _)) => {
                     rep.waiting += 1; // session still running: ingest once it ends
                 }
-                Some((id, _, false)) => {
+                Some((id, _, false, game)) => {
                     let sid = format!("a{id}");
                     db.conn.execute(
                         "INSERT INTO mango_files(path, session_id, status, size, mtime, rows, started_at, ended_at, driver, kernel, stats, checked_at, ingested_at)
@@ -860,18 +999,18 @@ pub fn ingest(db: &Db, cfg: &Config) -> Result<IngestReport> {
                             now
                         ],
                     )?;
-                    // The part of the log played on each server of this session.
-                    for (kid, k0, k1) in server_children(db, id)? {
+                    // The part of the log played on each server of this session, and
+                    // in each Roblox experience joined while Sober ran.
+                    for (ksid, k0, k1) in children(db, id, &game)? {
                         let (w0, w1) = ((k0 - start) as f64, (k1.min(end) - start) as f64);
                         if w1 - w0.max(0.0) < 10.0 {
                             continue;
                         }
                         let file = std::fs::File::open(&p)?;
-                        let ss = analyze_window(std::io::BufReader::new(file), &filter, Some((w0, w1)));
+                        let ss = analyze_opts(std::io::BufReader::new(file), &filter, Some((w0, w1)), roblox_log);
                         if ss.rows == 0 {
                             continue;
                         }
-                        let ksid = format!("s{kid}");
                         db.conn.execute(
                             "INSERT INTO mango_slices(path, session_id, stats, driver, kernel) VALUES (?1, ?2, ?3, ?4, ?5)
                              ON CONFLICT(path, session_id) DO UPDATE SET stats = ?3, driver = ?4, kernel = ?5",
@@ -911,20 +1050,35 @@ pub fn ingest(db: &Db, cfg: &Config) -> Result<IngestReport> {
     Ok(rep)
 }
 
-/// Server sessions (id, start, end) under a game session.
-fn server_children(db: &Db, parent: i64) -> Result<Vec<(i64, i64, i64)>> {
+/// Sessions inside a game session, as (session id, start, end): its ended server
+/// sessions (`s<id>`) and, for Sober, the ended Roblox experiences (`r<id>`)
+/// played while it ran. Each gets its own slice of the game's MangoHud log.
+fn children(db: &Db, parent: i64, game: &str) -> Result<Vec<(String, i64, i64)>> {
+    let mut out: Vec<(String, i64, i64)> = Vec::new();
     let mut st = db.conn.prepare(
         "SELECT id, started_at, COALESCE(ended_at, last_seen) FROM server_sessions WHERE parent_session_id = ?1 AND ended_at IS NOT NULL",
     )?;
-    let r = st.query_map([parent], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
-    Ok(r.collect::<std::result::Result<_, _>>()?)
+    let r = st.query_map([parent], |r| Ok((format!("s{}", r.get::<_, i64>(0)?), r.get(1)?, r.get(2)?)))?;
+    out.extend(r.collect::<std::result::Result<Vec<_>, _>>()?);
+    if game == "roblox" {
+        let mut st = db.conn.prepare(
+            "SELECT rs.id, MAX(rs.started_at, s.started_at), MIN(rs.ended_at, COALESCE(s.ended_at, s.last_seen))
+             FROM roblox_sessions rs JOIN sessions s ON s.id = ?1
+             WHERE rs.source = 'live' AND rs.ended_at IS NOT NULL
+               AND rs.started_at < COALESCE(s.ended_at, s.last_seen) AND rs.ended_at > s.started_at",
+        )?;
+        let r = st.query_map([parent], |r| Ok((format!("r{}", r.get::<_, i64>(0)?), r.get(1)?, r.get(2)?)))?;
+        out.extend(r.collect::<std::result::Result<Vec<_>, _>>()?);
+    }
+    Ok(out)
 }
 
 /// Combine every ingested log of a session (row-weighted) into its summary and
-/// mark it `mango_ingested = 1`. Server sessions (`s<id>`) use their log slices.
+/// mark it `mango_ingested = 1`. Server sessions (`s<id>`) and Roblox
+/// experience sessions (`r<id>`) use their slices of the parent's logs.
 pub fn fold_session(db: &Db, sid: &str) -> Result<()> {
     let list: Vec<(String, Option<String>, Option<String>)> = {
-        let q = if sid.starts_with('s') {
+        let q = if sid.starts_with('s') || sid.starts_with('r') {
             "SELECT stats, driver, kernel FROM mango_slices WHERE session_id = ?1"
         } else {
             "SELECT stats, driver, kernel FROM mango_files WHERE session_id = ?1 AND status IN ('ingested', 'deleted')"
@@ -960,7 +1114,7 @@ pub fn fold_session(db: &Db, sid: &str) -> Result<()> {
     )?;
     let ft_avg = wavg(&|s| s.frametime_avg_ms).map(|v| (v * 100.0).round() / 100.0);
     db.conn.execute(
-        "UPDATE session_perf SET avg_fps = COALESCE(?2, avg_fps), median_fps = ?3, high_fps = ?4,
+        "UPDATE session_perf SET avg_fps = COALESCE(?2, avg_fps), median_fps = COALESCE(?3, median_fps), high_fps = COALESCE(?4, high_fps),
              min_fps = COALESCE(?5, min_fps), max_fps = COALESCE(?6, max_fps), p1_low_fps = COALESCE(?7, p1_low_fps),
              p01_low_fps = ?8, frametime_avg_ms = ?9, frametime_p99_ms = ?10,
              fps_sample_count = MAX(fps_sample_count, ?11), fps_source = 'mangohud', mango_ingested = 1, updated_at = ?12
@@ -1310,6 +1464,148 @@ fps,frametime,cpu_load,cpu_power,gpu_load,cpu_temp,gpu_temp,gpu_core_clock,gpu_m
         let server = fps(format!("s{s}"));
         assert!(game > 80.0 && game < 120.0, "whole session mixes menus and server: {game}");
         assert!((server - 144.0).abs() < 1.0, "server slice only: {server}");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    fn hist(vals: &[(f64, u32)]) -> Hist {
+        let mut h = Hist::new(FPS_MAX, 0.1);
+        for (v, n) in vals {
+            h.add(*v, *n);
+        }
+        h
+    }
+
+    #[test]
+    fn roblox_fps_cap_clamps_bursts() {
+        // 240 FPS cap, a few unthrottled menu / loading bursts at 900-1400 FPS.
+        let h = hist(&[(240.0, 900), (238.0, 60), (180.0, 30), (900.0, 6), (1400.0, 4)]);
+        assert_eq!(h.detect_cap(), Some(240.0));
+        let (avg, med, high, max) = h.robust_fps().unwrap();
+        assert!(avg <= 240.0 && avg > 230.0, "avg clamped to the cap: {avg}");
+        assert_eq!(med, 240.0);
+        assert_eq!(high, 240.0, "p99 is not a burst");
+        assert_eq!(max, 240.0);
+        // The plain statistics would have been inflated.
+        assert!(h.mean_clamped(f64::MAX).unwrap() > 245.0);
+        // Capped and nothing faster: nothing to correct.
+        assert_eq!(hist(&[(240.0, 500), (200.0, 50)]).robust_fps(), None);
+        // A 60 FPS cap is found too.
+        assert_eq!(hist(&[(60.0, 400), (59.5, 100), (45.0, 50)]).detect_cap(), Some(60.0));
+    }
+
+    #[test]
+    fn roblox_fps_without_cap_drops_thin_burst_tail() {
+        // Uncapped, ~100 FPS, a 2% tail of 1000 FPS bursts.
+        let mut v: Vec<(f64, u32)> = (80..=120).map(|f| (f as f64, 12)).collect();
+        v.push((1000.0, 10));
+        let h = hist(&v);
+        assert_eq!(h.detect_cap(), None);
+        let (avg, _, high, max) = h.robust_fps().unwrap();
+        assert!((avg - 100.0).abs() < 1.0, "{avg}");
+        assert!(high <= 120.0 && max <= 120.0, "{high} {max}");
+        // A wide real distribution (no thin tail) is left alone.
+        let wide: Vec<(f64, u32)> = (50..=400).map(|f| (f as f64, 2)).collect();
+        assert_eq!(hist(&wide).robust_fps(), None);
+        // Too few frames to say anything.
+        assert_eq!(hist(&[(240.0, 10), (900.0, 2)]).robust_fps(), None);
+    }
+
+    #[test]
+    fn clamped_log_stats_need_enough_frames() {
+        let f = Filter { enabled: true, min_fps: 10.0, max_ft_ms: 250.0, trim_secs: 0.0 };
+        let few = "fps,frametime,elapsed\n900,1.1,0\n240,4.2,100000000\n240,4.2,200000000\n";
+        let st = analyze_opts(std::io::Cursor::new(few), &f, None, true);
+        assert_eq!(st.avg_fps, None, "a handful of rows never overrides live sampling");
+        assert_eq!(st.high_fps, None);
+        let plain = analyze_opts(std::io::Cursor::new(few), &f, None, false);
+        assert!(plain.avg_fps.is_some());
+        assert!(is_roblox_log("sober_2026-12-12_20-00-00"));
+        assert!(!is_roblox_log("java_2026-12-12_20-00-00"));
+    }
+
+    #[test]
+    fn ingest_sober_log_into_each_experience() {
+        use chrono::TimeZone;
+        let db = crate::db::test_db();
+        let now = crate::util::now();
+        let t0 = now - 7200;
+        db.upsert_game("roblox", "Roblox (Sober)", "roblox", "sober", "roblox", None, t0).unwrap();
+        let app = db.start_session("roblox", t0).unwrap();
+        // Experience A 100-300 s, menu, experience B 360-560 s.
+        let a = db.start_rsession(111, None, t0 + 100).unwrap();
+        db.end_rsession(a, t0 + 300, 10).unwrap();
+        let b = db.start_rsession(222, None, t0 + 360).unwrap();
+        db.end_rsession(b, t0 + 560, 10).unwrap();
+        db.ensure_game_for_place(111, None, None).unwrap();
+        db.ensure_game_for_place(222, None, None).unwrap();
+        db.end_session(app, t0 + 600, 10).unwrap();
+
+        let dir = std::env::temp_dir().join(format!("pbt-sober-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let name = chrono::Local.timestamp_opt(t0, 0).unwrap().format("sober_%Y-%m-%d_%H-%M-%S.csv").to_string();
+        let p = dir.join(name);
+        let mut text = String::from("fps,frametime,cpu_load,gpu_load,elapsed\n");
+        for i in 0..6000 {
+            let t = i as f64 / 10.0;
+            // A: capped at 240 with short loading bursts; B: capped at 144; menus burst freely.
+            let fps = if (100.0..300.0).contains(&t) {
+                if i % 50 == 0 { 1200.0 } else { 240.0 }
+            } else if (360.0..560.0).contains(&t) {
+                if i % 50 == 0 { 1100.0 } else { 144.0 }
+            } else {
+                60.0
+            };
+            text.push_str(&format!("{fps},{},30,90,{}\n", 1000.0 / fps, (t * 1e9) as i64));
+        }
+        std::fs::write(&p, text).unwrap();
+        let f = std::fs::File::options().write(true).open(&p).unwrap();
+        f.set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs((t0 + 600) as u64)).unwrap();
+        drop(f);
+
+        let mut cfg = Config::default();
+        cfg.telemetry.mangohud_log_dir = dir.to_string_lossy().to_string();
+        let rep = ingest(&db, &cfg).unwrap();
+        assert_eq!(rep.ingested, 1);
+        let get = |sid: String| -> (f64, f64) {
+            db.conn
+                .query_row("SELECT avg_fps, high_fps FROM session_perf WHERE session_id = ?1", [sid], |r| Ok((r.get(0)?, r.get(1)?)))
+                .unwrap()
+        };
+        let (fa, ha) = get(format!("r{a}"));
+        let (fb, hb) = get(format!("r{b}"));
+        assert!(fa <= 240.0 && fa > 235.0, "experience A, clamped to its cap: {fa}");
+        assert_eq!(ha, 240.0);
+        assert!(fb <= 144.0 && fb > 140.0, "experience B has its own numbers: {fb}");
+        assert_eq!(hb, 144.0);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn sober_log_needs_real_overlap() {
+        use chrono::TimeZone;
+        let db = crate::db::test_db();
+        let now = crate::util::now();
+        let t0 = now - 7200;
+        db.upsert_game("roblox", "Roblox (Sober)", "roblox", "sober", "roblox", None, t0).unwrap();
+        // The session starts 60 s after an earlier Sober run's log ended.
+        let s = db.start_session("roblox", t0 + 660).unwrap();
+        db.end_session(s, t0 + 1200, 10).unwrap();
+        let dir = std::env::temp_dir().join(format!("pbt-sober2-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let name = chrono::Local.timestamp_opt(t0, 0).unwrap().format("sober_%Y-%m-%d_%H-%M-%S.csv").to_string();
+        let p = dir.join(name);
+        let mut text = String::from("fps,frametime,elapsed\n");
+        for i in 0..6000 {
+            text.push_str(&format!("240,4.17,{}\n", (i as f64 / 10.0 * 1e9) as i64));
+        }
+        std::fs::write(&p, text).unwrap();
+        let f = std::fs::File::options().write(true).open(&p).unwrap();
+        f.set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs((t0 + 600) as u64)).unwrap();
+        drop(f);
+        let mut cfg = Config::default();
+        cfg.telemetry.mangohud_log_dir = dir.to_string_lossy().to_string();
+        let rep = ingest(&db, &cfg).unwrap();
+        assert_eq!((rep.ingested, rep.unmatched), (0, 1), "no overlap: not this session's log");
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

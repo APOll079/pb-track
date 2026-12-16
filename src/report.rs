@@ -2,8 +2,9 @@
 //!
 //! Games ("entries") are either apps (keyed by detection key, after executable
 //! merges) or canonical Roblox experiences (`rbx:<id>`). Sessions are live or
-//! backfilled timestamped rows; RoPro baseline totals are kept apart so they
-//! count toward totals but never skew time-of-day or daily analytics.
+//! backfilled timestamped rows; historical baseline totals (hours played before
+//! pb-track, imported from `baseline.json`) are kept apart so they count toward
+//! totals but never skew time-of-day or daily analytics.
 
 use anyhow::Result;
 use chrono::{Datelike, Duration, NaiveDate};
@@ -104,6 +105,43 @@ impl Totals {
     pub fn total(&self) -> i64 {
         self.tracked + self.baseline
     }
+}
+
+/// The day tracking began. Hours from before it live only in the baseline, so
+/// their first play has no timestamp: it is shown as "Before December 12".
+pub const TRACKING_SINCE: (i32, u32, u32) = (2026, 12, 12);
+
+/// "Before December 12".
+pub fn before_tracking_label() -> String {
+    let (y, m, d) = TRACKING_SINCE;
+    format!("Before {}", NaiveDate::from_ymd_opt(y, m, d).unwrap().format("%B %-d"))
+}
+
+/// When a game was first played, as shown everywhere (API, Library, game page,
+/// CLI): the first real session in local time (`Dec 14, 2026`), or "Before
+/// December 12" when there is none to go by. That is: no timestamp (missing,
+/// zero, not a plausible Unix time), a placeholder exactly at local midnight of
+/// the day tracking began, or a game with baseline hours (played before pb-track,
+/// so its first session is not its first play).
+pub fn first_played_label(tz: Tz, first_played: i64, baseline_secs: i64, now: i64) -> String {
+    if !first_played_is_real(tz, first_played, now) || baseline_secs > 0 {
+        return before_tracking_label();
+    }
+    tz::fmt_local(tz, first_played, "%b %-d, %Y")
+}
+
+/// A first-played timestamp that came from a real session.
+pub fn first_played_is_real(tz: Tz, t: i64, now: i64) -> bool {
+    // 2000-01-01: anything older is a default or a unit mix-up, not a session.
+    if t < 946_684_800 || t > now + 86_400 {
+        return false;
+    }
+    let (y, m, d) = TRACKING_SINCE;
+    let sentinel = NaiveDate::from_ymd_opt(y, m, d)
+        .and_then(|d| d.and_hms_opt(0, 0, 0))
+        .and_then(|n| n.and_local_timezone(tz).earliest())
+        .map(|d| d.timestamp());
+    sentinel != Some(t)
 }
 
 pub fn launcher_label(l: &str) -> &'static str {
@@ -290,7 +328,9 @@ impl Model {
             e.sessions += 1;
             e.longest = e.longest.max(d);
             e.last_played = e.last_played.max(s.end);
-            e.first_played = if e.first_played == 0 { s.start } else { e.first_played.min(s.start) };
+            if s.start > 0 {
+                e.first_played = if e.first_played == 0 { s.start } else { e.first_played.min(s.start) };
+            }
             if let Some(p) = self.perf.get(&s.id) {
                 if let (Some(f), n) = (p.avg_fps, p.fps_sample_count) {
                     if n > 0 {
@@ -323,6 +363,8 @@ impl Model {
             "longest_secs": t.longest,
             "last_played": if t.last_played > 0 { Some(t.last_played) } else { None },
             "last_played_label": if t.last_played > 0 { Some(tz::fmt_local(self.tz, t.last_played, "%b %-d, %Y")) } else { None },
+            "first_played": first_played_is_real(self.tz, t.first_played, self.now).then_some(t.first_played),
+            "first_played_label": first_played_label(self.tz, t.first_played, t.baseline, self.now),
             "share": if grand > 0 { total as f64 / grand as f64 } else { 0.0 },
         })
     }
@@ -352,6 +394,9 @@ impl Model {
                 agg.sessions += t.sessions;
                 agg.longest = agg.longest.max(t.longest);
                 agg.last_played = agg.last_played.max(t.last_played);
+                if first_played_is_real(self.tz, t.first_played, self.now) {
+                    agg.first_played = if agg.first_played == 0 { t.first_played } else { agg.first_played.min(t.first_played) };
+                }
                 agg.fps_sum += t.fps_sum;
                 agg.fps_n += t.fps_n;
                 if top.is_none_or(|(_, v)| val(e) > v) {
@@ -373,6 +418,8 @@ impl Model {
                     "longest_secs": agg.longest,
                     "last_played": if agg.last_played > 0 { Some(agg.last_played) } else { None },
                     "last_played_label": if agg.last_played > 0 { Some(tz::fmt_local(self.tz, agg.last_played, "%b %-d, %Y")) } else { None },
+                    "first_played": first_played_is_real(self.tz, agg.first_played, self.now).then_some(agg.first_played),
+                    "first_played_label": first_played_label(self.tz, agg.first_played, agg.baseline, self.now),
                     "share": if grand > 0 { total as f64 / grand as f64 } else { 0.0 },
                     "experiences": n,
                 }));
@@ -755,8 +802,6 @@ impl Model {
         v["perf"] = self.game_perf(id);
         v["servers"] = json!(self.game_servers(id));
         v["track_servers"] = json!(self.track_servers.get(id).copied().unwrap_or(true));
-        v["first_played_label"] =
-            json!(if t.first_played > 0 { Some(tz::fmt_local(self.tz, t.first_played, "%b %-d, %Y")) } else { None });
         Some(v)
     }
 
@@ -773,6 +818,8 @@ impl Model {
                     "raw_name": e.raw_name, "ignored": e.ignored, "hidden": e.hidden,
                     "tracked_secs": t.tracked, "baseline_secs": t.baseline, "sessions": t.sessions,
                     "avg_fps": t.avg_fps(),
+                    "first_played": first_played_is_real(self.tz, t.first_played, self.now).then_some(tz::iso(self.tz, t.first_played)),
+                    "first_played_label": first_played_label(self.tz, t.first_played, t.baseline, self.now),
                 })
             }).collect::<Vec<_>>(),
             "sessions": self.sessions.iter().map(|s| json!({
@@ -900,5 +947,35 @@ pub fn archetype(hours: &[i64; 24]) -> &'static str {
         17..=20 => "Evening Grinder",
         21..=23 => "Night Owl",
         _ => "Midnight Marauder",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn first_played_before_tracking() {
+        let tz: Tz = "Europe/Stockholm".parse().unwrap();
+        let now = 1_797_400_000; // Dec 16, 2026
+        assert_eq!(before_tracking_label(), "Before December 12");
+        // Missing, zero, negative, implausible or in the future: no real timestamp.
+        for t in [0, -5, 12_345, now + 10 * 86_400] {
+            assert_eq!(first_played_label(tz, t, 0, now), "Before December 12", "{t}");
+        }
+        // Placeholder at local midnight of the rollout day.
+        let midnight = NaiveDate::from_ymd_opt(2026, 12, 12).unwrap().and_hms_opt(0, 0, 0).unwrap();
+        let sentinel = midnight.and_local_timezone(tz).unwrap().timestamp();
+        assert_eq!(first_played_label(tz, sentinel, 0, now), "Before December 12");
+        // Baseline hours were played before tracking, whatever the first session says.
+        let real = sentinel + 3600 * 50; // Dec 14, 02:00 local
+        assert_eq!(first_played_label(tz, real, 7200, now), "Before December 12");
+        // A real session: local date.
+        assert_eq!(first_played_label(tz, real, 0, now), "Dec 14, 2026");
+        assert!(first_played_is_real(tz, real, now));
+        assert!(!first_played_is_real(tz, sentinel, now));
+        // 23:30 UTC on Dec 12 is already Dec 13 in Stockholm.
+        let late = sentinel + 3600 * 24 + 1800;
+        assert_eq!(first_played_label(tz, late, 0, now), "Dec 13, 2026");
     }
 }

@@ -182,14 +182,21 @@ async fn api_live(State(st): State<St>) -> Response {
                             "perf": e.perf,
                         }));
                     }
-                    None => items.push(json!({
-                        "id": "roblox", "name": "Roblox", "launcher": "roblox", "launcher_label": "Roblox",
-                        "icon": media::url_for("roblox", "Roblox", Kind::Icon),
-                        "banner": media::url_for("roblox", "Roblox", Kind::Banner),
-                        "started_at": g.started_at, "app_started_at": g.started_at,
-                        "roblox_url": "https://www.roblox.com/home", "in_menus": true,
-                        "perf": g.perf,
-                    })),
+                    // Back in Sober's menu / lobby: no experience is playing. The timer
+                    // counts time in the menu (since the last experience closed), and
+                    // session averages from that experience are not shown as live.
+                    None => {
+                        let perf = g.perf.clone().map(|p| crate::state::LivePerf { avg_fps: None, p1_low_fps: None, ..p });
+                        items.push(json!({
+                            "id": "roblox", "name": "Roblox", "launcher": "roblox", "launcher_label": "Roblox",
+                            "icon": media::url_for("roblox", "Roblox", Kind::Icon),
+                            "banner": media::url_for("roblox", "Roblox", Kind::Banner),
+                            "started_at": s.roblox_menu_since.unwrap_or(g.started_at), "app_started_at": g.started_at,
+                            "menu_since": s.roblox_menu_since,
+                            "roblox_url": "https://www.roblox.com/home", "in_menus": true,
+                            "perf": perf,
+                        }));
+                    }
                 }
                 continue;
             }

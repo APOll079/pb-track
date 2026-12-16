@@ -1,5 +1,6 @@
-//! Playtime baseline: hours recorded before pb-track existed (e.g. from the
-//! RoPro extension), read from a local JSON file that never lives in the repo.
+//! Historical baseline: hours played before pb-track was installed, read from a
+//! local JSON file that never lives in the repo. Baseline hours count toward
+//! totals but carry no timestamps, so they never appear in habit charts.
 //!
 //! Default location: `$XDG_CONFIG_HOME/pb-track/baseline.json`
 //! (`~/.config/pb-track/baseline.json`). Format:
@@ -7,7 +8,6 @@
 //! ```json
 //! {
 //!   "version": 1,
-//!   "source": "ropro_baseline",
 //!   "experiences": [
 //!     { "name": "Some Game", "places": [{ "place_id": 123, "hours": 10 }] },
 //!     { "name": "Republished Game",
@@ -33,6 +33,9 @@ use std::path::{Path, PathBuf};
 
 use crate::db::Db;
 
+/// Source id stored with baseline rows. The value is historical and kept as is:
+/// rows already imported under it, and files that name it, must keep matching
+/// (a re-import replaces them instead of adding them twice).
 pub const BASELINE_SOURCE: &str = "ropro_baseline";
 
 pub fn default_path() -> PathBuf {

@@ -27,6 +27,8 @@ const LEAVE_MARKERS: &[&str] = &[
     "Disconnection Notification",
     "NetworkClient:Remove",
     "[FLog::Network] Client:Disconnect",
+    // Back to the app shell (home / menu) without closing Sober.
+    "returnToLuaApp",
 ];
 
 /// Digits following `key` (case-insensitive), skipping up to 4 separator chars like `: ="`.

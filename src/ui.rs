@@ -78,7 +78,10 @@ fn render_status(systemd: &Option<String>) -> String {
                             e.place_id
                         );
                     }
-                    None => o += "      └─ in menus (no experience joined)\n",
+                    None => match s.roblox_menu_since {
+                        Some(t) => o += &format!("      └─ back in the Sober menu for {}\n", fmt_clock(now - t)),
+                        None => o += "      └─ in the Sober menu (no experience joined)\n",
+                    },
                 }
             }
         }
@@ -136,20 +139,23 @@ pub fn stats(days: Option<u32>, limit: usize, all: bool) -> Result<()> {
     let grand: i64 = rows.iter().map(|(_, v)| v.0).sum();
 
     println!("\n  Total playtime by game{period}");
-    let mut t = table(&["Game", "Playtime", "Sessions", "Last played", "Source"]);
+    let totals = m.totals();
+    let mut t = table(&["Game", "Playtime", "Sessions", "First played", "Last played", "Source"]);
     for (e, (secs, n, last)) in rows.iter().take(40) {
+        let tt = totals.get(&e.id).cloned().unwrap_or_default();
         t.add_row(vec![
             Cell::new(&e.name),
             Cell::new(fmt_duration(*secs)),
             Cell::new(n),
-            Cell::new(if *last > 0 { fmt_ago(*last) } else { "baseline".into() }),
+            Cell::new(report::first_played_label(m.tz, tt.first_played, tt.baseline, now())),
+            Cell::new(if *last > 0 { fmt_ago(*last) } else { "baseline only".into() }),
             Cell::new(report::launcher_label(&e.launcher)),
         ]);
     }
     if rows.is_empty() {
-        t.add_row(vec!["(no sessions yet)", "", "", "", ""]);
+        t.add_row(vec!["(no sessions yet)", "", "", "", "", ""]);
     } else {
-        t.add_row(vec![Cell::new("TOTAL"), Cell::new(fmt_duration(grand)), Cell::new(""), Cell::new(""), Cell::new("")]);
+        t.add_row(vec![Cell::new("TOTAL"), Cell::new(fmt_duration(grand)), Cell::new(""), Cell::new(""), Cell::new(""), Cell::new("")]);
     }
     right(&mut t, &[1, 2]);
     println!("{t}");

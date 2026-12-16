@@ -1,7 +1,7 @@
 //! SQLite storage at ~/.local/share/pb-track/pb-track.db (WAL, bundled SQLite).
 //!
 //! Schema v2 adds canonical Roblox games (several place ids -> one game),
-//! RoPro baseline totals, session sources (live / backfill), launcher tags
+//! historical baseline totals, session sources (live / backfill), launcher tags
 //! and executable merges. `open()` migrates a v1 database in place.
 
 use anyhow::{bail, Context, Result};
@@ -905,6 +905,23 @@ impl Db {
         Ok(id)
     }
 
+    /// A place's universe became known from the log. If another game already owns
+    /// that universe (e.g. a grouped experience like "LGBTQ+ Vibe" and one of its
+    /// sub-places) and this place only had an unnamed placeholder, the placeholder
+    /// joins that game. Returns the place's canonical game.
+    pub fn adopt_universe(&self, place: u64, universe: u64) -> Result<i64> {
+        if let (Some(owner), Some(cur)) = (self.game_by_universe(universe)?, self.game_for_place(place)?) {
+            if owner != cur {
+                let placeholder = self.roblox_game(cur)?.is_some_and(|g| g.name.is_none() && !g.name_locked);
+                if placeholder {
+                    self.merge_roblox_games(cur, owner)?;
+                    return Ok(owner);
+                }
+            }
+        }
+        self.ensure_game_for_place(place, Some(universe), None)
+    }
+
     /// Record what the Roblox API says about a place. Joins the place to the game
     /// that already owns its universe (merging placeholders). Locked names and
     /// curated URLs are never overwritten. Returns the canonical game id.
@@ -1011,19 +1028,28 @@ impl Db {
         Ok(())
     }
 
-    /// Latest live experience session of canonical game `game` that ended at or after `since`.
-    pub fn recent_ended_rsession(&self, game: i64, since: i64) -> Result<Option<(i64, i64)>> {
+    /// The live experience session that ended last (any game), if it ended at or
+    /// after `since`: (session id, canonical game id, started_at). A hop merge may
+    /// only reopen this one, so time spent in another experience in between is
+    /// never folded into an earlier session.
+    pub fn last_ended_rsession(&self, since: i64) -> Result<Option<(i64, i64, i64)>> {
         Ok(self
             .conn
             .query_row(
-                "SELECT rs.id, rs.started_at FROM roblox_sessions rs
+                "SELECT rs.id, m.game_id, rs.started_at FROM roblox_sessions rs
                  JOIN roblox_place_map m ON m.place_id = rs.place_id
-                 WHERE m.game_id = ?1 AND rs.source = 'live' AND rs.ended_at IS NOT NULL AND rs.ended_at >= ?2
-                 ORDER BY rs.ended_at DESC LIMIT 1",
-                params![game, since],
-                |r| Ok((r.get(0)?, r.get(1)?)),
+                 WHERE rs.source = 'live' AND rs.ended_at IS NOT NULL AND rs.ended_at >= ?1
+                 ORDER BY rs.ended_at DESC, rs.id DESC LIMIT 1",
+                params![since],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
             )
             .optional()?)
+    }
+
+    /// Remove an experience session that turned out to continue an earlier one.
+    pub fn discard_rsession(&self, id: i64) -> Result<()> {
+        self.conn.execute("DELETE FROM roblox_sessions WHERE id = ?1", [id])?;
+        Ok(())
     }
 
     pub fn reopen_rsession(&self, id: i64, now: i64) -> Result<()> {
@@ -1305,8 +1331,15 @@ mod tests {
         let g = db.ensure_game_for_place(42, None, None).unwrap();
         let id = db.start_rsession(42, None, 100).unwrap();
         db.end_rsession(id, 200, 0).unwrap();
-        assert_eq!(db.recent_ended_rsession(g, 200 - 90).unwrap(), Some((id, 100)));
-        assert_eq!(db.recent_ended_rsession(g, 201).unwrap(), None);
+        assert_eq!(db.last_ended_rsession(200 - 90).unwrap(), Some((id, g, 100)));
+        assert_eq!(db.last_ended_rsession(201).unwrap(), None);
+        // Another experience ending later is now the last one: no hop back to 42.
+        let other = db.ensure_game_for_place(77, None, None).unwrap();
+        let o = db.start_rsession(77, None, 210).unwrap();
+        db.end_rsession(o, 260, 0).unwrap();
+        assert_eq!(db.last_ended_rsession(200 - 90).unwrap(), Some((o, other, 210)));
+        db.discard_rsession(o).unwrap();
+        assert_eq!(db.last_ended_rsession(200 - 90).unwrap(), Some((id, g, 100)));
     }
 
     #[test]

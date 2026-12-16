@@ -15,6 +15,10 @@ pub struct LiveState {
     pub running: bool,
     pub games: Vec<LiveGame>,
     pub roblox: Option<LiveExperience>,
+    /// Sober is open with no experience: back in the menu / lobby since then
+    /// (unset before the first experience of a Sober run).
+    #[serde(default)]
+    pub roblox_menu_since: Option<i64>,
     pub sober_log: Option<String>,
     #[serde(default)]
     pub web_url: Option<String>,

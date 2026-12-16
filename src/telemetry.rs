@@ -476,6 +476,8 @@ struct Accum {
     vram_total: Option<f64>,
     source: Option<&'static str>,
     n: i64,
+    /// Frame-cap / burst clamping of FPS statistics (Roblox, see `Hist::robust_fps`).
+    clamp: bool,
 }
 
 impl Accum {
@@ -493,6 +495,7 @@ impl Accum {
             vram_total: None,
             source: None,
             n: 0,
+            clamp: false,
         }
     }
 
@@ -594,7 +597,26 @@ impl Accum {
             s.hw_avg[i] = r1(self.hw[i].avg());
             s.hw_peak[i] = r1(self.hw[i].max);
         }
+        if self.clamp {
+            // Too few frames to find a cap yet (a just-joined experience): the
+            // median, which one unthrottled burst cannot move, stands in for the mean.
+            if let Some(h) = fh.filter(|h| h.count() > 0 && h.count() < 30) {
+                s.avg_fps = r1(h.q(0.5));
+                s.high_fps = r1(h.q(0.9));
+            }
+            if let Some((avg, med, high, max)) = fh.and_then(|h| h.robust_fps()) {
+                s.avg_fps = Some(avg);
+                s.median_fps = Some(med);
+                s.high_fps = Some(high);
+                s.max_fps = Some(max);
+            }
+        }
         s
+    }
+
+    /// The detected frame cap, when clamping is on.
+    fn cap(&self) -> Option<f64> {
+        self.clamp.then(|| self.hists.as_ref().and_then(|(f, _)| f.detect_cap())).flatten()
     }
 
     fn bucket(&self, offset_sec: i64, bucket_secs: i64) -> Bucket {
@@ -700,10 +722,24 @@ impl Track {
         self.dirty = true;
     }
 
+    /// Clamp FPS statistics to the session's frame cap and drop unthrottled
+    /// bursts (Roblox: menus and loading screens render far past the cap).
+    pub fn set_clamp(&mut self, on: bool) {
+        self.total.clamp = on;
+    }
+
     fn close_bucket(&mut self, offset: i64) {
         if self.cur.n > 0 {
             let len = self.bucket_len(offset);
-            self.pending.push(self.cur.bucket(offset, len));
+            let mut b = self.cur.bucket(offset, len);
+            // A burst inside one bucket must not draw a spike past the cap.
+            if let (Some(cap), Some(f)) = (self.total.cap(), b.fps) {
+                if f > cap * 1.02 {
+                    b.fps = Some(cap);
+                    b.frametime_ms = Some((100_000.0 / cap).round() / 100.0);
+                }
+            }
+            self.pending.push(b);
         }
         self.cur = Accum::new(false);
     }
