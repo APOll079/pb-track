@@ -26,6 +26,30 @@ pub struct GameInfo {
     #[serde(rename = "rootPlaceId")]
     pub root_place_id: Option<u64>,
     pub name: String,
+    /// Legacy genre ("All" means none), and the newer two-level genre.
+    #[serde(default)]
+    pub genre: Option<String>,
+    #[serde(default)]
+    pub genre_l1: Option<String>,
+}
+
+impl GameInfo {
+    /// Genre tags worth keeping ("All" / empty are not genres).
+    pub fn genres(&self) -> Vec<String> {
+        let mut v: Vec<String> = Vec::new();
+        for g in [&self.genre, &self.genre_l1].into_iter().flatten() {
+            let g = g.trim();
+            if g.is_empty() || g.eq_ignore_ascii_case("all") || v.iter().any(|x| x.eq_ignore_ascii_case(g)) {
+                continue;
+            }
+            v.push(g.to_string());
+        }
+        v
+    }
+}
+
+pub fn parse_games(text: &str) -> Result<Vec<GameInfo>> {
+    Ok(serde_json::from_str::<GamesResp>(text)?.data)
 }
 
 #[derive(Deserialize)]
@@ -74,8 +98,7 @@ fn join_ids(ids: &[u64]) -> String {
 
 pub async fn games_info(client: &reqwest::Client, universes: &[u64]) -> Result<Vec<GameInfo>> {
     let url = format!("https://games.roblox.com/v1/games?universeIds={}", join_ids(universes));
-    let r: GamesResp = client.get(url).send().await?.error_for_status()?.json().await?;
-    Ok(r.data)
+    parse_games(&client.get(url).send().await?.error_for_status()?.text().await?)
 }
 
 /// Returns (universe_id, name, root_place_id).
@@ -131,6 +154,10 @@ mod tests {
         .unwrap();
         assert_eq!(g.data[0].name, "Blox Fruits");
         assert_eq!(g.data[0].root_place_id, Some(2753915549));
+        assert!(g.data[0].genres().is_empty());
+        let g = parse_games(r#"{"data":[{"id":1,"rootPlaceId":2,"name":"X","genre":"All","genre_l1":"RPG"},{"id":3,"name":"Y","genre":"Town and City"}]}"#).unwrap();
+        assert_eq!(g[0].genres(), vec!["RPG"]);
+        assert_eq!(g[1].genres(), vec!["Town and City"]);
         let t: ThumbList = serde_json::from_str(
             r#"{"data":[{"targetId":1,"state":"Completed","imageUrl":"https://tr.rbxcdn.com/a/512/512/Image/Png","version":"x"}]}"#,
         )

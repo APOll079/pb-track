@@ -1,0 +1,41 @@
+# pb-track server: dashboard + sync receiver (no process scanning).
+# Installed by deploy/proxmox/install-lxc.sh; standalone copy for manual installs:
+#   install -m 644 pb-track-server.service /etc/systemd/system/
+#   systemctl daemon-reload && systemctl enable --now pb-track-server
+# Secrets and overrides (PB_TRACK_SYNC_TOKEN, PB_TRACK_PORT) live in /etc/pb-track/env (0600).
+[Unit]
+Description=pb-track server (dashboard + sync receiver)
+Documentation=https://github.com/APOll079/pb-track
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=pb-track
+Group=pb-track
+Environment=XDG_CONFIG_HOME=/var/lib/pb-track/config
+Environment=XDG_DATA_HOME=/var/lib/pb-track/data
+Environment=XDG_CACHE_HOME=/var/lib/pb-track/cache
+Environment=XDG_RUNTIME_DIR=/run/pb-track
+Environment=HOME=/var/lib/pb-track
+Environment=PB_TRACK_BIND=0.0.0.0
+Environment=PB_TRACK_SYNC_MODE=receive
+EnvironmentFile=-/etc/pb-track/env
+RuntimeDirectory=pb-track
+RuntimeDirectoryMode=0700
+ExecStart=/usr/local/bin/pb-track server
+Restart=on-failure
+RestartSec=5
+UMask=0027
+
+# Hardening
+NoNewPrivileges=yes
+ProtectSystem=strict
+ReadWritePaths=/var/lib/pb-track
+ProtectHome=yes
+PrivateTmp=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+
+[Install]
+WantedBy=multi-user.target

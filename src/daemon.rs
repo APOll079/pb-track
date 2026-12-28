@@ -158,6 +158,7 @@ struct Daemon {
     merge_barrier: i64,
     last_media: i64,
     last_backup_check: i64,
+    last_rules: i64,
     web_url: Option<String>,
     sampler: Option<Sampler>,
     /// Telemetry per session id ("a<id>" / "r<id>").
@@ -409,10 +410,18 @@ impl Daemon {
                 eprintln!("pb-track: backup written to {}", p.display());
             }
         }
+        if now - self.last_rules >= RULES_EVERY {
+            self.last_rules = now;
+            if let Some(n) = log_err(crate::ops::auto_apply(&self.db, &self.cfg), "rules") {
+                if n > 0 {
+                    eprintln!("pb-track: rules changed {n} new game(s)");
+                }
+            }
+        }
         if now - self.last_media >= MEDIA_EVERY {
             self.last_media = now;
             if self.cfg.ui.auto_fetch_art {
-                crate::media::spawn_refresh(self.cfg.clone());
+                crate::artwork::spawn_refresh(self.cfg.clone(), None, false);
             }
         }
         // Fast polling must not mean constant state-file writes.
@@ -1101,7 +1110,7 @@ impl Daemon {
                     eprintln!("pb-track: place {place_id} is \"{name}\"");
                     // New game: fetch its artwork soon.
                     if self.cfg.ui.auto_fetch_art {
-                        crate::media::spawn_refresh(self.cfg.clone());
+                        crate::artwork::spawn_refresh(self.cfg.clone(), None, false);
                     }
                 }
                 self.write_state(true);
@@ -1192,6 +1201,8 @@ impl Daemon {
             sober_log: self.tail.current().map(|p| p.display().to_string()),
             web_url: self.web_url.clone(),
             gpu_name: self.sampler.as_ref().and_then(|s| s.gpu_name()),
+            mirrored: false,
+            mirrored_at: None,
         }
     }
 
@@ -1207,8 +1218,48 @@ impl Daemon {
     }
 }
 
+/// How often rules are applied to newly discovered games.
+const RULES_EVERY: i64 = 60;
+
+/// `pb-track server` (and `daemon` with `[sync] mode = "receive"`): the
+/// dashboard and sync receiver only. No process scanning, no log tailing.
+pub async fn run_server() -> Result<()> {
+    let cfg = Config::load_or_create()?;
+    let db = Db::open()?;
+    crate::bundle::clean_tmp();
+    if !cfg.sync.is_receive() {
+        eprintln!("pb-track: server mode without [sync] mode = \"receive\": the dashboard is writable");
+    }
+    if cfg.sync.is_receive() && cfg.sync.token.trim().is_empty() {
+        eprintln!("pb-track: no sync token set ([sync] token or PB_TRACK_SYNC_TOKEN); desktop pushes will be refused");
+    }
+    let url = crate::web::spawn(&cfg).await?;
+    eprintln!("pb-track: server ({}) listening on {}:{} — {url}", cfg.sync.mode_label(), cfg.web.bind, cfg.web.port);
+    let mut sigterm = signal(SignalKind::terminate())?;
+    let mut sigint = signal(SignalKind::interrupt())?;
+    let mut hourly = tokio::time::interval(Duration::from_secs(3600));
+    loop {
+        tokio::select! {
+            _ = hourly.tick() => {
+                let cfg = Config::load_or_create().unwrap_or_else(|_| cfg.clone());
+                if let Some(Some(p)) = log_err(crate::backup::maybe_run(&db, &cfg), "backup") {
+                    eprintln!("pb-track: backup written to {}", p.display());
+                }
+                crate::bundle::clean_tmp();
+            }
+            _ = sigterm.recv() => break,
+            _ = sigint.recv() => break,
+        }
+    }
+    eprintln!("pb-track: server stopped");
+    Ok(())
+}
+
 pub async fn run() -> Result<()> {
     let cfg = Config::load_or_create()?;
+    if cfg.sync.is_receive() {
+        return run_server().await;
+    }
     let db = Db::open()?;
     db.close_orphans()?;
     log_err(telemetry::prune_orphans(&db), "telemetry cleanup");
@@ -1234,6 +1285,9 @@ pub async fn run() -> Result<()> {
     } else {
         None
     };
+
+    crate::bundle::clean_tmp();
+    crate::sync::spawn_agent(&cfg);
 
     let (ntx, mut nrx) = mpsc::unbounded_channel();
     let (rtx, mut rrx) = mpsc::unbounded_channel::<Resolved>();
@@ -1269,6 +1323,7 @@ pub async fn run() -> Result<()> {
         // First media pass ~1 minute after start, first backup check right away.
         last_media: start - MEDIA_EVERY + 60,
         last_backup_check: 0,
+        last_rules: 0,
         web_url,
         sampler: None,
         tracks: HashMap::new(),
@@ -1417,6 +1472,7 @@ impl Daemon {
             merge_barrier: 0,
             last_media: start,
             last_backup_check: start,
+            last_rules: start,
             web_url: None,
             sampler: None,
             tracks: HashMap::new(),

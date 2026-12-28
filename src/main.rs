@@ -1,11 +1,14 @@
+mod artwork;
 mod backfill;
 mod backup;
+mod bundle;
 mod catalog;
 mod config;
 mod daemon;
 mod db;
 mod hw;
 mod mango;
+mod ops;
 mod media;
 mod platform;
 mod procscan;
@@ -16,8 +19,11 @@ mod settings;
 mod sober;
 mod stores;
 mod state;
+mod sync;
+mod stats;
 mod telemetry;
 mod theme;
+mod tar;
 mod tz;
 mod ui;
 mod util;
@@ -103,6 +109,125 @@ enum Cmd {
     Backup,
     /// Diagnose detection: Sober log paths and parsed lines, running game candidates
     Doctor,
+    /// Export or import a state bundle (database, config, baseline, artwork) as one .tar
+    Bundle {
+        #[command(subcommand)]
+        cmd: BundleCmd,
+    },
+    /// Run as a server: dashboard + sync receiver, no process scanning
+    /// (sets [sync] mode = "receive" unless PB_TRACK_SYNC_MODE says otherwise)
+    Server,
+    /// Health check for containers: GET /api/homepage on 127.0.0.1:<port>
+    /// ([web] port or PB_TRACK_PORT); exit 0 on HTTP 200, else 1. Silent on success.
+    Health,
+}
+
+#[derive(Subcommand)]
+enum BundleCmd {
+    /// Write a bundle (default ./pb-track-bundle-YYYYMMDD-HHMMSS.tar)
+    Export {
+        /// Output file
+        #[arg(short, long)]
+        out: Option<std::path::PathBuf>,
+        /// Leave the artwork cache out
+        #[arg(long)]
+        no_media: bool,
+        /// Keep the sync token and SteamGridDB key in config.toml (they are blanked by default)
+        #[arg(long)]
+        include_secrets: bool,
+    },
+    /// Import a bundle: replace this machine's data (default) or merge into it
+    Import {
+        /// Bundle file
+        file: std::path::PathBuf,
+        /// Only check the bundle and show what would change
+        #[arg(long)]
+        dry_run: bool,
+        /// Add games and sessions that aren't here yet instead of replacing everything
+        #[arg(long)]
+        merge: bool,
+        /// Don't import config.toml / baseline.json
+        #[arg(long)]
+        no_config: bool,
+        /// Don't import artwork
+        #[arg(long)]
+        no_media: bool,
+        /// Import even while a pb-track daemon is running here, and replace even
+        /// when the bundle has fewer sessions than this database
+        #[arg(long)]
+        force: bool,
+    },
+}
+
+/// Exit code for `pb-track health`.
+fn health() -> i32 {
+    let port = config::Config::load_or_create().map(|c| c.web.port).unwrap_or(7842);
+    let r = rt().and_then(|rt| {
+        rt.block_on(async {
+            let c = reqwest::Client::builder().no_proxy().timeout(std::time::Duration::from_secs(5)).build()?;
+            let r = c.get(format!("http://127.0.0.1:{port}/api/homepage")).send().await?;
+            Ok(r.status().as_u16())
+        })
+    });
+    match r {
+        Ok(200) => 0,
+        Ok(code) => {
+            eprintln!("pb-track health: HTTP {code}");
+            1
+        }
+        Err(e) => {
+            eprintln!("pb-track health: {e:#}");
+            1
+        }
+    }
+}
+
+fn bundle_cmd(cmd: BundleCmd) -> Result<()> {
+    match cmd {
+        BundleCmd::Export { out, no_media, include_secrets } => {
+            let out = out.unwrap_or_else(|| std::path::PathBuf::from(bundle::default_name()));
+            let db = db::Db::open()?;
+            let m = bundle::export(&db, bundle::ExportOpts { media: !no_media, include_secrets }, &out)?;
+            let size = std::fs::metadata(&out).map(|m| m.len()).unwrap_or(0);
+            println!(
+                "Wrote {} ({:.1} MB, schema {}, {} artwork files{}).",
+                out.display(),
+                size as f64 / 1e6,
+                m["schema"],
+                m["media_files"],
+                if include_secrets { ", secrets included" } else { "" }
+            );
+            Ok(())
+        }
+        BundleCmd::Import { file, dry_run, merge, no_config, no_media, force } => {
+            let running = state::LiveState::read().is_some_and(|s| !s.mirrored && s.is_live(util::now()));
+            if running && !dry_run && !force {
+                anyhow::bail!(
+                    "a pb-track daemon is running; stop it first (systemctl --user stop pb-track) or pass --force"
+                );
+            }
+            let mut db = db::Db::open()?;
+            let opts = bundle::ImportOpts { dry_run, merge, config: !no_config, media: !no_media, force, snapshot: true };
+            let r = bundle::import(&mut db, &file, opts)?;
+            let side = |k: &str| format!("{} games, {} sessions, {} h", r[k]["games"], r[k]["sessions"], r[k]["hours"]);
+            println!("Bundle:  {} (schema {}, {})", side("incoming"), r["manifest"]["schema"], r["manifest"]["created_label"].as_str().unwrap_or("?"));
+            println!("Here:    {}", side("current"));
+            for w in r["warnings"].as_array().into_iter().flatten() {
+                println!("Warning: {}", w.as_str().unwrap_or(""));
+            }
+            if dry_run {
+                println!("Dry run ({}): nothing changed.", r["mode"].as_str().unwrap_or(""));
+            } else {
+                for a in r["applied"].as_array().into_iter().flatten() {
+                    println!("Done:    {}", a.as_str().unwrap_or(""));
+                }
+                if let Some(b) = r["backup"].as_str() {
+                    println!("Previous database saved as {}", backup::backup_dir().join(b).display());
+                }
+            }
+            Ok(())
+        }
+    }
 }
 
 fn rt() -> Result<tokio::runtime::Runtime> {
@@ -182,9 +307,14 @@ fn backfill() -> Result<()> {
 
 fn fetch_media(force: bool) -> Result<()> {
     let cfg = config::Config::load_or_create()?;
-    let r = rt()?.block_on(media::refresh_with(&cfg, force))?;
-    let (icons, banners) = media::cached_count();
-    println!("Downloaded {} images. Cache now holds {icons} icons and {banners} banners in {}.", r.downloaded, media::media_dir().display());
+    let r = rt()?.block_on(artwork::refresh(&cfg, None, force))?;
+    let [icons, covers, banners] = media::cached_count();
+    println!(
+        "{} images downloaded, {} found in local files. Cache now holds {icons} icons, {covers} covers and {banners} banners in {}.",
+        r.downloaded,
+        r.local,
+        media::media_dir().display()
+    );
     if !r.failed.is_empty() {
         println!("{} items failed or aren't available yet:", r.failed.len());
         for f in r.failed.iter().take(12) {
@@ -225,7 +355,11 @@ fn web(no_open: bool) -> Result<()> {
 
 fn main() {
     let cli = Cli::parse();
-    if !matches!(cli.cmd, Cmd::Daemon | Cmd::Web { .. }) {
+    if matches!(cli.cmd, Cmd::Server) && std::env::var_os("PB_TRACK_SYNC_MODE").is_none() {
+        // Still single-threaded: no runtime or other threads exist yet.
+        std::env::set_var("PB_TRACK_SYNC_MODE", "receive");
+    }
+    if !matches!(cli.cmd, Cmd::Daemon | Cmd::Web { .. } | Cmd::Server) {
         // Behave like a normal CLI when piped into `head` etc.
         unsafe { libc::signal(libc::SIGPIPE, libc::SIG_DFL) };
     }
@@ -246,6 +380,9 @@ fn main() {
             Ok(())
         }),
         Cmd::Doctor => ui::doctor(),
+        Cmd::Bundle { cmd } => bundle_cmd(cmd),
+        Cmd::Server => rt().and_then(|rt| rt.block_on(daemon::run_server())),
+        Cmd::Health => std::process::exit(health()),
     };
     if let Err(e) = res {
         eprintln!("pb-track: {e:#}");

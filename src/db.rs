@@ -20,7 +20,7 @@ pub fn db_path() -> PathBuf {
     data_dir().join("pb-track.db")
 }
 
-pub const SCHEMA_VERSION: i64 = 6;
+pub const SCHEMA_VERSION: i64 = 7;
 
 /// v3: per-session performance summaries and a bucketed timeline.
 /// `session_id` is the dashboard id: "a<rowid>" (app) or "r<rowid>" (Roblox).
@@ -114,6 +114,64 @@ CREATE TABLE IF NOT EXISTS server_info (
     fetched_at INTEGER NOT NULL
 );
 "#;
+
+/// v7 (additive): artwork attempts, game tags, hidden apps, reusable rules and
+/// an operations log with undo data.
+const SCHEMA_V7: &str = r#"
+CREATE TABLE IF NOT EXISTS artwork (
+    game_id    TEXT NOT NULL,
+    kind       TEXT NOT NULL,
+    source     TEXT NOT NULL,
+    file       TEXT,
+    origin     TEXT,
+    status     TEXT NOT NULL,
+    error      TEXT,
+    fetched_at INTEGER NOT NULL,
+    PRIMARY KEY (game_id, kind)
+);
+CREATE TABLE IF NOT EXISTS game_tags (
+    game_id TEXT NOT NULL,
+    tag     TEXT NOT NULL,
+    source  TEXT NOT NULL,
+    PRIMARY KEY (game_id, tag)
+) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS game_hidden (
+    game_id   TEXT PRIMARY KEY,
+    hidden_at INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS rules (
+    id         INTEGER PRIMARY KEY,
+    kind       TEXT NOT NULL,
+    pattern    TEXT NOT NULL,
+    target     TEXT,
+    enabled    INTEGER NOT NULL DEFAULT 1,
+    created_at INTEGER NOT NULL,
+    applied_at INTEGER,
+    hits       INTEGER NOT NULL DEFAULT 0
+);
+CREATE TABLE IF NOT EXISTS ops_log (
+    id        INTEGER PRIMARY KEY,
+    at        INTEGER NOT NULL,
+    action    TEXT NOT NULL,
+    summary   TEXT NOT NULL,
+    undo      TEXT,
+    snapshot  TEXT,
+    undone_at INTEGER
+);
+"#;
+
+/// One recorded artwork attempt (`artwork` table).
+#[derive(Debug, Clone)]
+pub struct ArtRow {
+    pub game_id: String,
+    pub kind: String,
+    pub source: String,
+    pub file: Option<String>,
+    pub origin: Option<String>,
+    pub status: String,
+    pub error: Option<String>,
+    pub fetched_at: i64,
+}
 
 const SCHEMA_V4: &str = r#"
 CREATE TABLE IF NOT EXISTS session_env (
@@ -303,8 +361,11 @@ fn add_column(conn: &Connection, table: &str, col: &str, decl: &str) -> Result<(
 impl Db {
     pub fn open() -> Result<Db> {
         std::fs::create_dir_all(data_dir())?;
-        let path = db_path();
-        let conn = Connection::open(&path).with_context(|| format!("opening {}", path.display()))?;
+        Self::open_path(&db_path())
+    }
+
+    pub fn open_path(path: &std::path::Path) -> Result<Db> {
+        let conn = Connection::open(path).with_context(|| format!("opening {}", path.display()))?;
         conn.busy_timeout(std::time::Duration::from_secs(5))?;
         conn.pragma_update(None, "journal_mode", "WAL")?;
         conn.pragma_update(None, "synchronous", "NORMAL")?;
@@ -315,12 +376,32 @@ impl Db {
         Ok(db)
     }
 
+    /// Bring the schema up to date (after an import replaced the database).
+    pub fn migrate_now(&self) -> Result<()> {
+        self.conn.pragma_update(None, "journal_mode", "WAL")?;
+        self.migrate()
+    }
+
+    /// Open a scratch copy (bundle import) and bring it up to date without the
+    /// pre-migration backup a real database gets.
+    pub fn open_scratch(path: &std::path::Path) -> Result<Db> {
+        let conn = Connection::open(path).with_context(|| format!("opening {}", path.display()))?;
+        conn.busy_timeout(std::time::Duration::from_secs(5))?;
+        let db = Db { conn };
+        db.migrate_inner(false)?;
+        Ok(db)
+    }
+
     fn migrate(&self) -> Result<()> {
+        self.migrate_inner(true)
+    }
+
+    fn migrate_inner(&self, keep_copy: bool) -> Result<()> {
         let c = &self.conn;
         let version: i64 = c.query_row("PRAGMA user_version", [], |r| r.get(0))?;
         let has_tables: i64 = c.query_row("SELECT COUNT(*) FROM sqlite_master WHERE type = 'table'", [], |r| r.get(0))?;
         let on_disk = c.path().is_some_and(|p| !p.is_empty());
-        if on_disk && has_tables > 0 && version < SCHEMA_VERSION {
+        if keep_copy && on_disk && has_tables > 0 && version < SCHEMA_VERSION {
             // Keep an untouched copy of the old schema before changing anything.
             let dir = crate::backup::backup_dir();
             std::fs::create_dir_all(&dir)?;
@@ -411,6 +492,10 @@ impl Db {
         if version < 6 {
             c.execute_batch(&format!("BEGIN; {SCHEMA_V6} PRAGMA user_version = 6; COMMIT;"))
                 .context("migrating database to v6")?;
+        }
+        if version < 7 {
+            c.execute_batch(&format!("BEGIN; {SCHEMA_V7} PRAGMA user_version = 7; COMMIT;"))
+                .context("migrating database to v7")?;
         }
         // Idempotent: re-key history recorded under anti-cheat / bootstrap stubs.
         self.canonicalize_stubs().context("moving stub sessions to the real game")?;
@@ -538,6 +623,111 @@ impl Db {
             params![k, v],
         )?;
         Ok(())
+    }
+
+    pub fn meta_get(&self, k: &str) -> Result<Option<String>> {
+        Ok(self.conn.query_row("SELECT v FROM meta WHERE k = ?1", [k], |r| r.get(0)).optional()?.flatten())
+    }
+
+    // ---------------- v7: hidden apps, tags, artwork ----------------
+
+    pub fn hidden_apps(&self) -> Result<std::collections::HashSet<String>> {
+        let mut st = self.conn.prepare("SELECT game_id FROM game_hidden")?;
+        let rows = st.query_map([], |r| r.get::<_, String>(0))?;
+        Ok(rows.collect::<std::result::Result<_, _>>()?)
+    }
+
+    pub fn set_app_hidden(&self, id: &str, hidden: bool) -> Result<()> {
+        if hidden {
+            self.conn.execute(
+                "INSERT INTO game_hidden(game_id, hidden_at) VALUES (?1, ?2) ON CONFLICT(game_id) DO NOTHING",
+                params![id, crate::util::now()],
+            )?;
+        } else {
+            self.conn.execute("DELETE FROM game_hidden WHERE game_id = ?1", [id])?;
+        }
+        Ok(())
+    }
+
+    /// game id → tags (sorted).
+    pub fn all_tags(&self) -> Result<HashMap<String, Vec<String>>> {
+        let mut st = self.conn.prepare("SELECT game_id, tag FROM game_tags ORDER BY lower(tag)")?;
+        let rows = st.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
+        let mut m: HashMap<String, Vec<String>> = HashMap::new();
+        for r in rows {
+            let (g, t) = r?;
+            let v = m.entry(g).or_default();
+            // Older rows may hold "Racing" and "racing" for one game: show one.
+            if !v.iter().any(|x| x.to_lowercase() == t.to_lowercase()) {
+                v.push(t);
+            }
+        }
+        Ok(m)
+    }
+
+    /// Add a tag. A user tag replaces an automatic one of the same name.
+    pub fn add_tag(&self, id: &str, tag: &str, source: &str) -> Result<bool> {
+        // Tags are case-insensitive: "racing" must not sit next to "Racing".
+        let existing: Option<(String, String)> = self
+            .conn
+            .query_row(
+                "SELECT tag, source FROM game_tags WHERE game_id = ?1 AND tag = ?2 COLLATE NOCASE",
+                params![id, tag],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        if let Some((old, old_src)) = existing {
+            if source != "user" || (old_src == "user" && old == tag) {
+                return Ok(false);
+            }
+            // A user tag takes over an automatic one (or re-spells their own).
+            self.conn.execute("DELETE FROM game_tags WHERE game_id = ?1 AND tag = ?2", params![id, old])?;
+        }
+        let n = if source == "user" {
+            self.conn.execute(
+                "INSERT INTO game_tags(game_id, tag, source) VALUES (?1, ?2, ?3)
+                 ON CONFLICT(game_id, tag) DO UPDATE SET source = excluded.source WHERE source != 'user'",
+                params![id, tag, source],
+            )?
+        } else {
+            self.conn.execute("INSERT OR IGNORE INTO game_tags(game_id, tag, source) VALUES (?1, ?2, ?3)", params![id, tag, source])?
+        };
+        Ok(n > 0)
+    }
+
+    pub fn remove_tag(&self, id: &str, tag: &str) -> Result<bool> {
+        Ok(self.conn.execute("DELETE FROM game_tags WHERE game_id = ?1 AND tag = ?2 COLLATE NOCASE", params![id, tag])? > 0)
+    }
+
+    pub fn record_art(&self, a: &ArtRow) -> Result<()> {
+        self.conn.execute(
+            "INSERT INTO artwork(game_id, kind, source, file, origin, status, error, fetched_at) VALUES (?1,?2,?3,?4,?5,?6,?7,?8)
+             ON CONFLICT(game_id, kind) DO UPDATE SET source = ?3, file = ?4, origin = ?5, status = ?6, error = ?7, fetched_at = ?8",
+            params![a.game_id, a.kind, a.source, a.file, a.origin, a.status, a.error, a.fetched_at],
+        )?;
+        Ok(())
+    }
+
+    pub fn art_rows(&self) -> Result<HashMap<(String, String), ArtRow>> {
+        let mut st = self.conn.prepare("SELECT game_id, kind, source, file, origin, status, error, fetched_at FROM artwork")?;
+        let rows = st.query_map([], |r| {
+            Ok(ArtRow {
+                game_id: r.get(0)?,
+                kind: r.get(1)?,
+                source: r.get(2)?,
+                file: r.get(3)?,
+                origin: r.get(4)?,
+                status: r.get(5)?,
+                error: r.get(6)?,
+                fetched_at: r.get(7)?,
+            })
+        })?;
+        let mut m = HashMap::new();
+        for r in rows {
+            let a = r?;
+            m.insert((a.game_id.clone(), a.kind.clone()), a);
+        }
+        Ok(m)
     }
 
     /// Close sessions left open by a crash / power loss at their last heartbeat.
@@ -1259,7 +1449,7 @@ impl Db {
         Ok(out)
     }
 
-    fn split_id(id: &str) -> Result<(&'static str, i64)> {
+    pub fn split_id(id: &str) -> Result<(&'static str, i64)> {
         let (t, n) = id.split_at(1.min(id.len()));
         let n: i64 = n.parse().context("bad session id")?;
         match t {
@@ -1288,21 +1478,24 @@ impl Db {
             Some((_, None)) => bail!("that session is still running"),
             Some(_) => {}
         }
-        let tx = self.conn.unchecked_transaction()?;
-        tx.execute(&format!("DELETE FROM {table} WHERE id = ?1"), [n])?;
+        // Callers that batch several changes (ops.rs) already hold a transaction.
+        let tx = if self.conn.is_autocommit() { Some(self.conn.unchecked_transaction()?) } else { None };
+        self.conn.execute(&format!("DELETE FROM {table} WHERE id = ?1"), [n])?;
         crate::telemetry::delete(self, id)?;
         if table == "sessions" {
             let children: Vec<i64> = {
-                let mut st = tx.prepare("SELECT id FROM server_sessions WHERE parent_session_id = ?1")?;
+                let mut st = self.conn.prepare("SELECT id FROM server_sessions WHERE parent_session_id = ?1")?;
                 let r = st.query_map([n], |r| r.get(0))?;
                 r.collect::<std::result::Result<_, _>>()?
             };
             for c in children {
-                tx.execute("DELETE FROM server_sessions WHERE id = ?1", [c])?;
+                self.conn.execute("DELETE FROM server_sessions WHERE id = ?1", [c])?;
                 crate::telemetry::delete(self, &format!("s{c}"))?;
             }
         }
-        tx.commit()?;
+        if let Some(tx) = tx {
+            tx.commit()?;
+        }
         Ok(())
     }
 
@@ -1384,6 +1577,31 @@ pub fn test_db() -> Db {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tags_are_case_insensitive() {
+        let db = test_db();
+        let tags = |db: &Db| {
+            let mut v: Vec<(String, String)> = db
+                .conn
+                .prepare("SELECT tag, source FROM game_tags WHERE game_id = 'rbx:1' ORDER BY tag")
+                .unwrap()
+                .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+                .unwrap()
+                .map(|r| r.unwrap())
+                .collect();
+            v.sort();
+            v
+        };
+        assert!(db.add_tag("rbx:1", "Racing", "user").unwrap());
+        assert!(!db.add_tag("rbx:1", "racing", "steam").unwrap());
+        assert!(!db.add_tag("rbx:1", "Racing", "user").unwrap());
+        assert!(db.add_tag("rbx:1", "racing", "user").unwrap());
+        assert_eq!(tags(&db), vec![("racing".to_string(), "user".to_string())]);
+        assert!(db.add_tag("rbx:1", "Obby", "roblox").unwrap());
+        assert!(db.add_tag("rbx:1", "OBBY", "user").unwrap());
+        assert_eq!(tags(&db), vec![("OBBY".into(), "user".into()), ("racing".into(), "user".into())]);
+    }
 
     #[test]
     fn canonical_grouping_and_merge() {

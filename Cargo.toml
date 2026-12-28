@@ -15,13 +15,15 @@ comfy-table = "8.0.1"
 libc = "0.2.191"
 notify = "9.0.0"
 nvml-wrapper = "0.13.0"
-reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json"] }
-rusqlite = { version = "0.44.0", features = ["bundled"] }
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json", "stream"] }
+rusqlite = { version = "0.44.0", features = ["bundled", "backup"] }
 serde = { version = "1.0.230", features = ["derive"] }
 serde_json = "1.0.157"
-tokio = { version = "1.54.2", features = ["rt", "macros", "time", "sync", "signal", "net", "process"] }
+tokio = { version = "1.54.2", features = ["rt", "macros", "time", "sync", "signal", "net", "process", "fs", "io-util"] }
 toml = "1.2.3"
 toml_edit = "0.25.21"
+tokio-util = { version = "0.7", default-features = false, features = ["io"] }
+http-body-util = "0.1"
 
 [profile.release]
 opt-level = 3

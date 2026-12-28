@@ -1,0 +1,11 @@
+# gethomepage.dev bookmarks for pb-track. Merge into your homepage bookmarks.yaml.
+- pb-track:
+    - Dashboard:
+        - icon: mdi-gamepad-variant-outline
+          href: http://pb-track.lan:7842/
+    - Statistics:
+        - icon: mdi-chart-bar
+          href: http://pb-track.lan:7842/#/stats
+    - Sessions:
+        - icon: mdi-history
+          href: http://pb-track.lan:7842/#/sessions

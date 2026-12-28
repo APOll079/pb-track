@@ -50,7 +50,7 @@ pub struct SteamApp {
     pub installdir: String,
 }
 
-fn steam_roots() -> Vec<PathBuf> {
+pub fn steam_roots() -> Vec<PathBuf> {
     let h = home_dir();
     vec![
         h.join(".local/share/Steam"),

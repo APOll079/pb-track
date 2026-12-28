@@ -49,6 +49,18 @@ pub fn add_hours(tz: Tz, start: i64, end: i64, buckets: &mut [i64; 24]) {
     }
 }
 
+/// Add the seconds of [start, end) to a weekday × clock-hour grid (row 0 = Monday).
+pub fn add_week_hours(tz: Tz, start: i64, end: i64, grid: &mut [[i64; 24]; 7]) {
+    let mut t = start;
+    while t < end {
+        let Some(l) = tz.timestamp_opt(t, 0).single() else { break };
+        let into_hour = (l.minute() * 60 + l.second()) as i64;
+        let seg_end = (t - into_hour + 3600).min(end);
+        grid[l.weekday().num_days_from_monday() as usize][l.hour() as usize] += seg_end - t;
+        t = seg_end;
+    }
+}
+
 /// ("23:40 to 01:15", "December 12–13") for a session.
 pub fn session_label(tz: Tz, start: i64, end: i64, now: i64) -> (String, String) {
     let s = tz.timestamp_opt(start, 0).single().unwrap();
@@ -113,6 +125,16 @@ mod tests {
         assert_eq!(h[23], 20 * 60);
         assert_eq!(h[0], 60 * 60);
         assert_eq!(h[1], 15 * 60);
+    }
+
+    #[test]
+    fn week_grid_splits_at_hours_and_midnight() {
+        // Sunday 2026-12-13 23:40 → Monday 00:30.
+        let mut g = [[0i64; 24]; 7];
+        add_week_hours(STO, ts(2026, 12, 13, 23, 40), ts(2026, 12, 14, 0, 30), &mut g);
+        assert_eq!(g[6][23], 20 * 60);
+        assert_eq!(g[0][0], 30 * 60);
+        assert_eq!(g.iter().flatten().sum::<i64>(), 50 * 60);
     }
 
     #[test]

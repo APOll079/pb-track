@@ -29,7 +29,17 @@ pub struct LiveState {
     /// mtime (unix seconds) of the config.toml the daemon has loaded.
     #[serde(default)]
     pub config_mtime: Option<i64>,
+    /// Written by a pb-track server from a desktop agent's push: the pid is the
+    /// agent's (on another machine), so liveness goes by `mirrored_at` instead.
+    #[serde(default)]
+    pub mirrored: bool,
+    /// When the server received this state (server clock).
+    #[serde(default)]
+    pub mirrored_at: Option<i64>,
 }
+
+/// A mirrored state older than this (agents push at least once a minute) is stale.
+pub const MIRROR_STALE_SECS: i64 = 190;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct LiveServer {
@@ -137,10 +147,26 @@ impl LiveState {
 
     /// Is the daemon that wrote this still alive and updating?
     pub fn is_live(&self, now: i64) -> bool {
+        if self.mirrored {
+            return self.running && self.mirrored_at.is_some_and(|t| now - t <= MIRROR_STALE_SECS);
+        }
         let fresh = now - self.updated_at <= (self.poll_interval_secs as i64) * 3 + 10;
         let alive = std::fs::read_to_string(format!("/proc/{}/cmdline", self.pid))
             .map(|c| c.contains("pb-track"))
             .unwrap_or(false);
         self.running && fresh && alive
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn mirrored_state_skips_the_pid_check() {
+        let s = LiveState { pid: u32::MAX - 7, running: true, updated_at: 100, poll_interval_secs: 1, mirrored: true, mirrored_at: Some(1000), ..Default::default() };
+        assert!(s.is_live(1100));
+        assert!(!s.is_live(1000 + MIRROR_STALE_SECS + 1));
+        let local = LiveState { mirrored: false, ..s };
+        assert!(!local.is_live(1100));
     }
 }

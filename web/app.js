@@ -11,7 +11,7 @@ const LNAME = { roblox: 'Roblox', ea: 'EA', ubisoft: 'Ubisoft', battlenet: 'Batt
 const LORDER = ['roblox', 'ea', 'ubisoft', 'battlenet', 'epic', 'gog', 'wine', 'native', 'modrinth', 'prism', 'steam'];
 /** Metric visibility from Settings (everything shows until the server says otherwise). */
 const M = (k) => !(live.metrics && live.metrics[k] === false);
-const fmtMs = (v) => (v == null ? '—' : `${(Math.round(v * 10) / 10).toFixed(1)} ms`);
+const fmtMs = (v) => (v == null ? '—' : `${v >= 100 ? Math.round(v) : (Math.round(v * 10) / 10).toFixed(1)} ms`);
 const fmtMHz = (v) => (v == null ? null : `${nf.format(Math.round(v))} MHz`);
 const fmtC = (v) => (v == null ? null : `${Math.round(v)}°C`);
 const fmtW = (v) => (v == null ? null : `${Math.round(v)} W`);
@@ -37,7 +37,7 @@ function dur(s) {
   s = Math.max(0, Math.round(s || 0));
   const h = Math.floor(s / 3600), m = Math.floor((s % 3600) / 60);
   if (h > 0) return m ? `${h}h ${m}m` : `${h}h`;
-  if (m > 0) return `${m} min`;
+  if (m > 0) return `${m}m`;
   return `${s}s`;
 }
 function durLong(s) {
@@ -51,6 +51,13 @@ function durLong(s) {
 const fmt1 = (v) => (v == null ? '—' : (Math.round(v * 10) / 10).toFixed(v >= 100 ? 0 : 1).replace(/\.0$/, ''));
 const fmtFps = (v) => (v == null ? '—' : String(Math.round(v)));
 const fmtPct = (v) => (v == null ? '—' : `${Math.round(v)}%`);
+/** A share in percent (0–100) as a whole number; tiny non-zero shares read "<1%". */
+const pct0 = (p) => (!(p > 0) ? '0%' : p < 1 ? '<1%' : `${Math.round(p)}%`);
+/** Grid columns that never leave one card alone on a row: n ≤ 7 in one row, else two even rows. */
+const balCols = (n, min = 150, gap = 12) => {
+  const c = n <= 7 ? Math.max(1, n) : Math.ceil(n / 2);
+  return `grid-template-columns:repeat(auto-fit,minmax(max(${min}px,calc((100% - ${(c - 1) * gap}px) / ${c})),1fr))`;
+};
 function fmtMB(v) {
   if (v == null) return '—';
   return v >= 1024 ? `${(v / 1024).toFixed(v >= 10240 ? 0 : 1)} GB` : `${Math.round(v)} MB`;
@@ -79,7 +86,13 @@ async function api(path, opts = {}) {
   if (opts.method && opts.method !== 'GET') headers['X-PB-Track'] = '1';
   const r = await fetch(path, { ...opts, headers });
   const j = await r.json().catch(() => ({}));
-  if (!r.ok) throw new Error(j.error || `${r.status} ${r.statusText}`);
+  if (!r.ok) {
+    // A read-only mirror (server in receive mode) refuses every edit with 403 + read_only.
+    const e = new Error(r.status === 403 && j.read_only ? 'This dashboard is a read-only mirror. Make changes on your desktop.' : (j.error || `${r.status} ${r.statusText}`));
+    e.status = r.status;
+    e.readOnly = !!j.read_only;
+    throw e;
+  }
   // Anything that changes data makes cached pages stale.
   if (opts.method && opts.method !== 'GET') { swrCache.clear(); platAt = 0; }
   return j;
@@ -97,7 +110,7 @@ async function swr(path, maxAge = 15000) {
     const route = location.hash;
     c.at = Date.now(); // one refresh at a time
     fetchIt().then((j) => {
-      if (JSON.stringify(j) === c.s || location.hash !== route || $('.sperf') || document.activeElement?.closest?.('#main input, #main select')) return;
+      if (JSON.stringify(j) === c.s || location.hash !== route || $('.sperf') || $('.modal-wrap') || document.activeElement?.closest?.('#main input, #main select')) return;
       render({ soft: true });
     }).catch(() => {});
   }
@@ -105,13 +118,109 @@ async function swr(path, maxAge = 15000) {
 }
 const post = (p, body) => api(p, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
 
-function toast(msg, err = false) {
+function toast(msg, err = false, ms = 3200) {
   const t = document.createElement('div');
   t.className = 'toast' + (err ? ' err' : '');
+  t.setAttribute('role', err ? 'alert' : 'status');
   t.textContent = msg;
   $('#toasts').appendChild(t);
-  setTimeout(() => { t.style.opacity = '0'; t.style.transition = 'opacity .3s'; }, 3200);
-  setTimeout(() => t.remove(), 3600);
+  setTimeout(() => { t.style.opacity = '0'; t.style.transition = 'opacity .3s'; }, ms);
+  setTimeout(() => t.remove(), ms + 400);
+  return t;
+}
+/** GET that never throws: null when the endpoint is missing or fails. */
+const apiSoft = (p) => api(p).catch(() => null);
+/** Text that goes into a data-tip attribute (the tooltip renders it as HTML). */
+const tipEsc = (s) => esc(esc(s));
+const RO = () => !!live.read_only;
+const plural = (n, w, ws = `${w}s`) => `${nf.format(n || 0)} ${n === 1 ? w : ws}`;
+
+/** After an edit or an undo: forget cached data and redraw the page in place. */
+function afterMutation() {
+  swrCache.clear();
+  gamesCache = null;
+  perfForget();
+  render({ soft: true });
+}
+
+/** A toast with an "Undo" button for an operation in the ops log. */
+function toastUndo(msg, opId) {
+  const t = toast(msg, false, 9000);
+  if (opId == null || RO()) return;
+  const b = document.createElement('button');
+  b.className = 'btn sm';
+  b.type = 'button';
+  b.textContent = 'Undo';
+  b.addEventListener('click', async () => {
+    b.disabled = true;
+    try { await post(`/api/ops/${encodeURIComponent(opId)}/undo`, {}); t.remove(); toast('Undone'); afterMutation(); } catch (e) { toast(e.message, true); b.disabled = false; }
+  });
+  t.classList.add('act');
+  t.appendChild(b);
+}
+
+/** Modal dialog. Resolves with `collect(box)` (or true) on OK, false on cancel /
+ *  Escape / backdrop. Tab stays inside the dialog; focus returns afterwards. */
+function modal({ title, body, ok = 'Confirm', cancel = 'Cancel', danger = false, wide = false, collect, validate, onOpen }) {
+  return new Promise((resolve) => {
+    const prev = document.activeElement;
+    const w = document.createElement('div');
+    w.className = 'modal-wrap';
+    w.innerHTML = `<div class="modal${wide ? ' wide' : ''}" role="dialog" aria-modal="true" aria-labelledby="modal-t">
+      <h2 id="modal-t">${esc(title)}</h2><div class="modal-b">${body}</div>
+      <div class="modal-f"><button type="button" class="btn ghost" data-m="0">${esc(cancel)}</button>${ok ? `<button type="button" class="btn ${danger ? 'danger-solid' : 'primary'}" data-m="1">${esc(ok)}</button>` : ''}</div></div>`;
+    document.body.appendChild(w);
+    const box = w.firstElementChild;
+    const close = (v, nav = false) => { document.removeEventListener('keydown', key, true); w.remove(); if (!nav) prev?.focus?.(); resolve(v); };
+    w._close = close;
+    const confirmIt = () => { if (validate && !validate(box)) return; close(collect ? collect(box) : true); };
+    function key(e) {
+      if (e.key === 'Escape') { e.preventDefault(); e.stopPropagation(); close(false); return; }
+      if (e.key === 'Enter' && e.target.matches?.('.modal input:not([type=checkbox]):not([type=file])') && ok) { e.preventDefault(); confirmIt(); return; }
+      if (e.key !== 'Tab') return;
+      const f = $$('button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea, a[href], [tabindex="0"]', box).filter((x) => x.offsetParent !== null);
+      if (!f.length) return;
+      const i = f.indexOf(document.activeElement);
+      if (e.shiftKey && i <= 0) { e.preventDefault(); f[f.length - 1].focus(); } else if (!e.shiftKey && i === f.length - 1) { e.preventDefault(); f[0].focus(); } else if (i < 0) { e.preventDefault(); f[0].focus(); }
+    }
+    document.addEventListener('keydown', key, true);
+    w.addEventListener('mousedown', (e) => { if (e.target === w) close(false); });
+    w.addEventListener('click', (e) => {
+      const b = e.target.closest('[data-m]');
+      if (!b || b.disabled) return;
+      if (b.dataset.m === '1') confirmIt(); else close(false);
+    });
+    onOpen?.(box);
+    (box.querySelector('.modal-b input, .modal-b select') || box.querySelector('[data-m="1"]') || box.querySelector('button'))?.focus();
+  });
+}
+
+/** What a bulk change would do (the server's preview), as modal content. */
+function previewHTML(pv) {
+  const ch = pv.changes || [];
+  const t = pv.totals || {};
+  const tot = joinS(t.games != null ? plural(t.games, 'game') : null, t.secs != null ? `${hrs(t.secs)} of playtime` : null, t.sessions != null ? plural(t.sessions, 'session') : null);
+  const warn = (pv.warnings || []).length ? `<div class="warnbox">${pv.warnings.map((x) => `<div>${esc(x)}</div>`).join('')}</div>` : '';
+  const shown = ch.slice(0, 200);
+  const list = ch.length ? `<div class="pv-list"><table class="tbl"><tbody>${shown.map((c) => `<tr><td><b>${esc(c.name || c.id)}</b></td><td class="muted">${esc(c.effect || '')}</td></tr>`).join('')}</tbody></table>${ch.length > shown.length ? `<div class="faint" style="padding:8px 12px">+${ch.length - shown.length} more</div>` : ''}</div>` : '<div class="empty" style="padding:18px"><b>Nothing would change</b>The selection is already in that state.</div>';
+  return `${tot ? `<p class="pv-tot">Affects ${esc(tot)}</p>` : ''}${warn}${list}`;
+}
+
+/** Every bulk action: ask the server for a preview, confirm, apply, offer Undo. */
+async function previewApply(url, body, { title, verb = 'Apply', danger = false, done } = {}) {
+  let pv;
+  try { pv = await post(url, { ...body, preview: true }); } catch (e) { toast(e.status === 404 ? 'This needs a newer pb-track server.' : e.message, true); return false; }
+  const empty = !(pv.changes || []).length;
+  const ok = await modal({ title, body: previewHTML(pv), ok: empty ? null : verb, cancel: empty ? 'Close' : 'Cancel', danger, wide: true });
+  if (!ok) return false;
+  try {
+    const r = await post(url, { ...body, preview: false });
+    const n = (r.changes || pv.changes || []).length;
+    const warn = (r.warnings || []).filter(Boolean);
+    toastUndo(`${verb}: ${plural(n, 'change')}${warn.length ? `. ${warn.join(' ')}` : ''}`, r.op_id);
+    done?.(r);
+    return true;
+  } catch (e) { toast(e.message, true); return false; }
 }
 
 // ---------- prefs ----------
@@ -283,8 +392,9 @@ async function pollLive() {
       setSaveState('ok', 'Saved · daemon reloaded');
     }
   } catch {
-    live = { running: false, items: [], offline: true };
+    live = { running: false, items: [], offline: true, read_only: live.read_only, mirror: live.mirror, mode: live.mode };
   }
+  applyRO();
   const sig = JSON.stringify(live.items.map((i) => [i.id, i.started_at, i.name, i.icon, i.banner, i.in_menus, i.place_id, i.server?.key, i.server?.label])) + live.running;
   if (sig !== liveSig) {
     liveSig = sig;
@@ -297,6 +407,24 @@ async function pollLive() {
   tickTimers();
 }
 
+/** Read-only mirror (server in receive mode): a slim banner and no write controls. */
+let roSig = null;
+function applyRO() {
+  const ro = RO();
+  document.body.classList.toggle('ro', ro);
+  const b = $('#ro-banner');
+  if (b) {
+    b.hidden = !ro;
+    const m = live.mirror || {};
+    const stale = ro && (!!m.stale || !m.seen_at);
+    b.classList.toggle('stale', stale);
+    const html = ro ? `${icon('cloud')}<span>Mirror of your desktop · last update ${esc(m.seen_label || 'never')}</span>${stale ? '<span class="badge warn">stale</span>' : ''}` : '';
+    if (b._h !== html) { b.innerHTML = html; b._h = html; }
+  }
+  if (roSig !== null && roSig !== ro && !$('.sperf')) render({ soft: true });
+  roSig = ro;
+}
+
 function tickTimers() {
   const n = nowSec();
   $$('.js-timer').forEach((el) => { el.textContent = clock(n - Number(el.dataset.start)); });
@@ -304,9 +432,11 @@ function tickTimers() {
 
 function renderSideLive() {
   const foot = $('#side-foot');
+  // Quiet when all is well; a dot only appears when something needs attention.
   if (live.offline) foot.innerHTML = '<span class="dot bad"></span><span>Dashboard offline</span>';
-  else if (live.running) foot.innerHTML = `<span class="dot ok"></span><span>Daemon running · pid ${esc(live.pid)}</span>`;
-  else foot.innerHTML = '<span class="dot bad"></span><span>Daemon not running</span>';
+  else if (live.running) foot.innerHTML = `<span data-tip="pb-track daemon, pid ${esc(live.pid)}">Tracking</span>`;
+  else if (live.mode === 'receive') foot.innerHTML = live.mirror?.stale ? '<span class="dot bad"></span><span>Desktop hasn’t synced lately</span>' : '<span>Mirror of your desktop</span>';
+  else foot.innerHTML = '<span class="dot bad"></span><span>Not tracking: daemon stopped</span>';
   const main = live.items[0];
   $('#side-live').innerHTML = main
     ? `<a class="mini" href="${gameHref(main.id)}">${img(main.icon, '', main.name, mono(main.name))}<div class="t"><div class="n">${esc(main.name)}</div><div class="c"><span class="js-timer" data-start="${main.started_at}">--:--:--</span></div></div><span class="dot live"></span></a>`
@@ -439,7 +569,7 @@ function stackedChart(series, launchers, off) {
 // ---------- router ----------
 const main = $('#main');
 let renderToken = 0;
-const routes = { '': viewOverview, library: viewLibrary, sessions: viewSessions, game: viewGame, manage: viewManage, settings: viewSettings, platform: viewPlatform };
+const routes = { '': viewOverview, library: viewLibrary, sessions: viewSessions, stats: viewStats, game: viewGame, manage: viewManage, settings: viewSettings, platform: viewPlatform };
 
 function parseHash() {
   const h = location.hash.replace(/^#\/?/, '');
@@ -460,6 +590,11 @@ async function render(opts = {}) {
   $$('.nav a').forEach((a) => a.classList.toggle('on', a.dataset.route === (r === 'game' ? 'library' : (r || 'overview'))));
   $$('#side-plat [data-plat]').forEach((a) => a.classList.toggle('on', r === 'platform' && a.dataset.plat === arg));
   const y = window.scrollY;
+  // Session select mode belongs to the page it was turned on in.
+  if (!opts.soft) { sessSel.clear(); document.body.classList.remove('sselect'); }
+  // A dialog belongs to the page that opened it: navigating away cancels it.
+  // Focus goes to the main area rather than back to a control that is about to be replaced.
+  if (!opts.soft && $('.modal-wrap')) { $$('.modal-wrap').forEach((w) => w._close?.(false, true)); main.focus({ preventScroll: true }); }
   // A soft render (background refresh) keeps the old page up until the new one is ready.
   if (!opts.soft) main.innerHTML = '<div class="page"><div class="skel" style="height:196px"></div><div class="kpis">' + '<div class="skel" style="height:96px"></div>'.repeat(4) + '</div></div>';
   try {
@@ -499,7 +634,7 @@ async function viewOverview() {
     <div class="kpi"><div class="k">${icon('clock')}Total playtime</div><div class="v">${hrsSplit(s.total_secs)}</div>
       <div class="split" data-tip="<b>${esc(hrs(tracked))}</b> tracked · <b>${esc(hrs(base))}</b> historical baseline (before tracking)"><i style="width:${(tracked / total) * 100}%;background:var(--accent)"></i><i style="width:${(base / total) * 100}%;background:var(--raised-2)"></i></div>
       <div class="s">${hrs(tracked)} tracked · ${hrs(base)} baseline</div></div>
-    <div class="kpi"><div class="k">${icon('layers')}Tracked sessions</div><div class="v">${hrsSplit(tracked)}</div><div class="s">${hrs(s.live_secs)} live · ${hrs(s.backfill_secs)} from Sober logs</div></div>
+    <div class="kpi"><div class="k">${icon('layers')}Tracked sessions</div><div class="v">${hrsSplit(tracked)}</div><div class="s">${hrs(s.live_secs)} live${s.backfill_secs > 0 ? ` · ${hrs(s.backfill_secs)} from Sober logs` : ''}</div></div>
     <div class="kpi"><div class="k">${icon('list')}Sessions played</div><div class="v">${nf.format(s.sessions)}</div><div class="s">avg ${dur(s.avg_secs)} per session</div></div>
     <div class="kpi"><div class="k">${icon('trophy')}Longest session</div><div class="v">${s.longest ? esc(dur(s.longest.secs)) : '—'}</div><div class="s">${s.longest ? `${esc(s.longest.game)} · ${esc(s.longest.date)}` : 'no sessions yet'}</div></div>
     <div class="kpi"><div class="k">${icon('flame')}Daily streak</div><div class="v">${s.streak_current}<small> day${s.streak_current === 1 ? '' : 's'}</small></div><div class="s">longest ${s.streak_longest} day${s.streak_longest === 1 ? '' : 's'}</div></div>
@@ -519,9 +654,9 @@ async function viewOverview() {
       <div class="grid-2">
         <div class="card chart-card"><div class="ch-head"><div><h3>Time of day</h3><div class="ch-sub">${peak != null ? `Peak hour ${pad2(peak)}:00–${pad2((peak + 1) % 24)}:00` : 'No tracked sessions yet'}</div></div>
           ${ins.archetype ? `<span class="archetype">${icon('moon')}${esc(ins.archetype)}</span>` : ''}</div>${hoursChart(ins.hours, peak)}</div>
-        <div class="card chart-card"><div class="ch-head"><div><h3>Day of week</h3><div class="ch-sub">Total hours per weekday</div></div></div>${dowChart(ins.dow)}</div>
+        <div class="card chart-card"><div class="ch-head"><div><h3>Day of week</h3></div></div>${dowChart(ins.dow)}</div>
       </div>
-      <div class="card chart-card" style="margin-top:12px"><div class="ch-head"><div><h3>Activity</h3><div class="ch-sub">Daily playtime over the past year</div></div></div>${heatmap(ins.heatmap)}</div>
+      <div class="card chart-card" style="margin-top:12px"><div class="ch-head"><div><h3>Activity</h3></div></div>${heatmap(ins.heatmap)}</div>
       <div class="card chart-card" style="margin-top:12px" id="stack-card">${stackCardInner(ins)}</div>
     </div>`;
 }
@@ -532,7 +667,7 @@ function stackCardInner(ins) {
   const ls = ins.launchers.length ? ins.launchers : [];
   const legend = ls.map((l) => `<button data-l="${l}" class="${off.includes(l) ? 'off' : ''}"><i style="background:${lc(l)}"></i>${LNAME[l] || l}</button>`).join('');
   const sub = { daily: 'Last 30 days', weekly: 'Last 26 weeks', monthly: 'Last 12 months' }[mode];
-  return `<div class="ch-head"><div><h3>Playtime over time</h3><div class="ch-sub">${sub} · stacked by source</div></div>
+  return `<div class="ch-head"><div><h3>Playtime over time</h3><div class="ch-sub">${sub}, by source</div></div>
     <div style="display:flex;gap:10px;align-items:center;flex-wrap:wrap"><div class="legend" id="stack-legend">${legend}</div>
     <div class="seg" id="stack-mode">${['daily', 'weekly', 'monthly'].map((m) => `<button data-m="${m}" class="${m === mode ? 'on' : ''}">${m[0].toUpperCase() + m.slice(1)}</button>`).join('')}</div></div></div>
     ${stackedChart(ins.stacked[mode], ls, off)}`;
@@ -568,6 +703,7 @@ async function viewLibrary() {
       <div class="seg" id="lib-view"><button data-v="grid" class="${prefs.get('libView', 'grid') === 'grid' ? 'on' : ''}">${icon('grid')}Cards</button><button data-v="table" class="${prefs.get('libView', 'grid') === 'table' ? 'on' : ''}">${icon('list')}Table</button></div>
       <label class="toggle"><input type="checkbox" id="lib-rollup" ${prefs.get('rollup', false) ? 'checked' : ''}><span class="sw"></span>Roll up Roblox experiences</label>
       <label class="toggle"><input type="checkbox" id="lib-baseline" ${prefs.get('baseline', true) ? 'checked' : ''}><span class="sw"></span>Include historical baseline</label>
+      <label class="toggle" id="lib-covers-l" ${prefs.get('libView', 'grid') === 'grid' ? '' : 'hidden'}><input type="checkbox" id="lib-covers" ${prefs.get('libCovers', false) ? 'checked' : ''}><span class="sw"></span>Portrait covers</label>
       <span class="grow"></span>
       <input class="field" id="lib-q" placeholder="Filter games…" value="${esc(prefs.get('libQ', ''))}" style="width:200px">
       <select class="field" id="lib-sort">${[['total', 'Most played'], ['last', 'Recently played'], ['sessions', 'Most sessions'], ['fps', 'Highest avg FPS'], ['name', 'Name']].map(([v, l]) => `<option value="${v}" ${prefs.get('libSort', 'total') === v ? 'selected' : ''}>${l}</option>`).join('')}</select>
@@ -594,12 +730,13 @@ function sortedGames() {
 
 function artButtons(g) {
   if (g.kind !== 'app') return '';
-  return `<button class="btn sm ghost" data-upload="${esc(g.id)}" data-kind="icon" title="Upload square icon">${icon('image')}Icon</button><button class="btn sm ghost" data-upload="${esc(g.id)}" data-kind="banner" title="Upload 16:9 banner">${icon('upload')}Banner</button>`;
+  return `<button class="btn sm ghost" data-w data-upload="${esc(g.id)}" data-kind="icon" title="Upload square icon">${icon('image')}Icon</button><button class="btn sm ghost" data-w data-upload="${esc(g.id)}" data-kind="banner" title="Upload 16:9 banner">${icon('upload')}Banner</button>`;
 }
 
 function libBody() {
   const { gs, ranked } = sortedGames();
   if (!gs.length) return '<div class="card empty"><b>No games yet</b>Play something, import your historical baseline or read past Sober logs (<code>pb-track backfill</code>).</div>';
+  if (prefs.get('libView', 'grid') === 'grid' && prefs.get('libCovers', false)) return coverGrid(gs, ranked);
   if (prefs.get('libView', 'grid') === 'grid') {
     return `<div class="lib-grid">${gs.map((g) => {
       const col = lc(g.launcher);
@@ -608,7 +745,7 @@ function libBody() {
       return `<article class="gcard">
         <a class="ban" href="${gameHref(g.id)}" ${g.kind === 'rollup' ? 'data-unroll="1"' : ''}>${img(g.banner, '', g.name, mono(g.name, true))}<span class="rank">#${ranked.get(g.id)}</span><span class="hrs">${hrs(g.total_secs)}</span>${img(g.icon, 'ic icon-img', '', mono(g.name))}</a>
         <div class="body"><a class="title" href="${gameHref(g.id)}" ${g.kind === 'rollup' ? 'data-unroll="1"' : ''}>${esc(g.name)}</a>
-          <div class="row">${pill(g.launcher, g.runner)}<span>${(g.share * 100).toFixed(1)}% of total</span></div>
+          <div class="row">${pill(g.launcher, g.runner)}<span>${pct0(g.share * 100)} of total</span></div>
           <div class="share" style="--pc:${col}"><i style="width:${Math.max(1, g.share * 100)}%"></i></div>
           <div class="row"><span>${sub}${M('avg_fps') && g.avg_fps != null ? ` · <span class="fps-tag" data-tip="Average FPS over sessions with FPS data">${fmtFps(g.avg_fps)} FPS</span>` : ''}</span><span data-tip="First played ${esc(g.first_played_label || '')}">${g.last_played_label ? esc(g.last_played_label) : esc(g.first_played_label || '')}</span></div>
           <div class="foot">${link}${g.baseline_secs && g.tracked_secs ? `<span class="tag" data-tip="${esc(hrs(g.baseline_secs))} baseline + ${esc(hrs(g.tracked_secs))} tracked">+${hrs(g.tracked_secs)} tracked</span>` : ''}</div>
@@ -630,10 +767,23 @@ function libBody() {
   </tbody></table></div>`;
 }
 
+/** Portrait (2:3) cards: the game's cover when it has one, else its banner and icon. */
+function coverGrid(gs, ranked) {
+  return `<div class="lib-grid covers">${gs.map((g) => {
+    const un = g.kind === 'rollup' ? 'data-unroll="1"' : '';
+    const art = g.has_cover && g.cover
+      ? img(g.cover, 'cv-img', g.name, mono(g.name))
+      : `<span class="cv-fb">${img(g.banner, 'bg', '', mono(g.name, true))}${img(g.icon, 'ic icon-img', g.name, mono(g.name))}</span>`;
+    return `<a class="ccard" href="${gameHref(g.id)}" ${un}><span class="cv">${art}<span class="rank">#${ranked.get(g.id)}</span><span class="hrs">${hrs(g.total_secs)}</span></span>
+      <span class="cbody"><b>${esc(g.name)}</b><span class="row">${pill(g.launcher)}<span class="faint">${esc(g.last_played_label || '')}</span></span></span></a>`;
+  }).join('')}</div>`;
+}
+
 afterRender.library = () => {
   const body = $('#lib-body');
   const redraw = () => { body.innerHTML = libBody(); };
-  $('#lib-view').addEventListener('click', (e) => { const b = e.target.closest('[data-v]'); if (!b) return; prefs.set('libView', b.dataset.v); $$('#lib-view button').forEach((x) => x.classList.toggle('on', x === b)); redraw(); });
+  $('#lib-view').addEventListener('click', (e) => { const b = e.target.closest('[data-v]'); if (!b) return; prefs.set('libView', b.dataset.v); $$('#lib-view button').forEach((x) => x.classList.toggle('on', x === b)); $('#lib-covers-l').hidden = b.dataset.v !== 'grid'; redraw(); });
+  $('#lib-covers').addEventListener('change', (e) => { prefs.set('libCovers', e.target.checked); redraw(); });
   $('#lib-rollup').addEventListener('change', (e) => { prefs.set('rollup', e.target.checked); render(); });
   $('#lib-baseline').addEventListener('change', (e) => { prefs.set('baseline', e.target.checked); render(); });
   $('#lib-q').addEventListener('input', (e) => { prefs.set('libQ', e.target.value); redraw(); });
@@ -666,9 +816,9 @@ $('#file-pick').addEventListener('change', async (e) => {
   if (!f || !uploadTarget) return;
   try {
     await api(`/api/games/${encodeURIComponent(uploadTarget.id)}/media?kind=${uploadTarget.kind}`, { method: 'POST', headers: { 'Content-Type': f.type || 'application/octet-stream' }, body: f });
-    toast(`${uploadTarget.kind === 'icon' ? 'Icon' : 'Banner'} updated`);
-    gamesCache = null;
-    render();
+    toast(`${ART_LABEL[uploadTarget.kind] || 'Image'} updated`);
+    artCache.delete(uploadTarget.id);
+    afterMutation();
   } catch (err) { toast(err.message, true); }
 });
 
@@ -682,20 +832,23 @@ async function viewGame(id) {
   if (g.secondary_url) links.push(ext(g.secondary_url, 'Archived original'));
   const stat = (k, v, s = '', cls = '') => `<div class="kpi ${cls}"><div class="k">${k}</div><div class="v">${v}</div>${s ? `<div class="s">${s}</div>` : ''}</div>`;
   const sess = g.session_list;
+  const nStats = M('avg_fps') ? 8 : 7;
+  const isRbx = platformOf(g) === 'roblox';
   return `<a class="back" href="#/library" onclick="if(history.length>1){history.back();return false}">${icon('back')}Back</a>
     <section class="dhero"><div class="bg" style="background-image:url('${esc(g.banner)}')"></div>
       <div class="dhero-in"><div class="who">${img(g.icon, 'ic', g.name, mono(g.name))}<div style="min-width:0">
         <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">${pill(g.launcher, g.runner)}${g.place_ids?.length ? g.place_ids.map((p) => `<span class="tag">place ${p}</span>`).join('') : ''}${g.raw_name ? `<span class="tag">${esc(g.raw_name)}</span>` : ''}</div>
         <h1>${esc(g.name)}</h1>
-        <div class="links">${links.join('')}${artButtons(g)}${XUI() && platformOf(g) !== g.launcher && platformOf(g) ? `<a class="link-ext" href="#/platform/${platformOf(g)}">${esc(LNAME[platformOf(g)] || platformOf(g))} overview ${icon('chev-r')}</a>` : ''}</div></div></div>
+        ${g.kind !== 'rollup' ? `<div class="gtags">${tagChips(g.id, g.tags)}</div>` : ''}
+        <div class="links">${links.join('')}${XUI() && platformOf(g) !== g.launcher && platformOf(g) ? `<a class="link-ext" href="#/platform/${platformOf(g)}">${esc(LNAME[platformOf(g)] || platformOf(g))} overview ${icon('chev-r')}</a>` : ''}</div></div></div>
         ${img(g.banner, 'wide', '', mono(g.name, true))}</div></section>
-    <div class="stat-row">
-      ${stat('Total playtime', hrsSplit(g.total_secs), g.baseline_secs ? `${hrs(g.baseline_secs)} historical baseline` : '')}
-      ${stat('Tracked', hrsSplit(g.tracked_secs), 'live + from Sober logs')}
+    <div class="stat-row" style="${balCols(nStats)}">
+      ${stat('Total playtime', hrsSplit(g.total_secs), g.baseline_secs ? `${hrs(g.baseline_secs)} baseline` : '')}
+      ${stat('Tracked', hrsSplit(g.tracked_secs), isRbx ? 'live + Sober logs' : 'recorded live')}
       ${stat('Sessions', nf.format(g.sessions))}
       ${stat('Average session', g.sessions ? esc(dur(g.avg_secs)) : '—')}
       ${stat('Longest session', g.longest_secs ? esc(dur(g.longest_secs)) : '—')}
-      ${M('avg_fps') ? stat('Avg FPS', fmtFps(g.avg_fps), g.avg_fps != null ? 'weighted by measured time' : 'no FPS data yet') : ''}
+      ${M('avg_fps') ? stat('Avg FPS', fmtFps(g.avg_fps), g.avg_fps != null ? 'time-weighted' : 'no FPS data yet') : ''}
       ${stat('First played', esc(g.first_played_label || '—'), '', 'kpi-date')}
       ${stat('Last played', esc(g.last_played_label || '—'), '', 'kpi-date')}
     </div>
@@ -708,10 +861,14 @@ async function viewGame(id) {
     </div>
     <div class="card chart-card" style="margin-top:12px"><div class="ch-head"><div><h3>Last 30 days</h3></div></div>${stackedChart(ins.stacked.daily, ins.launchers, [])}</div>
     <div class="card chart-card" style="margin-top:12px"><div class="ch-head"><div><h3>Activity</h3></div></div>${heatmap(ins.heatmap)}</div></div>
-    <div class="section"><div class="section-head"><h2>Sessions</h2><span class="hint">${sess.length} session${sess.length === 1 ? '' : 's'}</span></div>
-      ${sess.length ? sessionGroups(sess) : '<div class="card empty"><b>No timestamped sessions</b>Only historical baseline time so far (from before tracking began).</div>'}</div>`;
+    ${g.kind !== 'rollup' ? `<div class="section" id="art-sec">${artPanelHTML(g, artCache.get(g.id))}</div>` : ''}
+    <div class="section"><div class="section-head"><h2>Sessions</h2><div class="sh-r"><span class="hint">${sess.length} session${sess.length === 1 ? '' : 's'}</span>${sess.length ? selModeBtn() : ''}</div></div>
+      ${sess.length ? sessionGroups(sess) : '<div class="card empty"><b>No timestamped sessions</b>Only historical baseline time so far (from before tracking began).</div>'}</div>
+    <div class="bulkbar" id="sess-bar"></div>`;
 }
-afterRender.game = () => {
+afterRender.game = (id) => {
+  if (gameData && gameData.kind !== 'rollup') loadArtPanel(gameData);
+  drawSessBar();
   const gb = $('#game-graph');
   if (gb) {
     const sel = $('#game-graph-pick');
@@ -730,7 +887,7 @@ afterRender.game = () => {
 /** Servers / matches a game was played on, plus the per-game opt-out. */
 function gameServersHTML(g) {
   const list = g.servers || [];
-  const toggle = `<label class="toggle"><input type="checkbox" id="srv-track" data-id="${esc(g.id)}" ${g.track_servers !== false ? 'checked' : ''}><span class="sw"></span>Track servers</label>`;
+  const toggle = `<label class="toggle" data-w><input type="checkbox" id="srv-track" data-id="${esc(g.id)}" ${g.track_servers !== false ? 'checked' : ''}><span class="sw"></span>Track servers</label>`;
   if (!list.length) {
     // Only offer the switch where it matters: games that can have servers.
     return g.kind === 'app' ? `<div class="section"><div class="section-head"><h2>Servers</h2>${toggle}</div>
@@ -749,7 +906,7 @@ function deltaBadge(pct, higherIsBetter, label) {
   if (pct == null) return '';
   const good = higherIsBetter ? pct >= 0 : pct <= 0;
   const flat = Math.abs(pct) < 1;
-  return `<span class="delta ${flat ? 'flat' : good ? 'up' : 'down'}">${pct > 0 ? '+' : ''}${fmt1(pct)}% ${esc(label)}</span>`;
+  return `<span class="delta ${flat ? 'flat' : good ? 'up' : 'down'}">${Math.round(pct) > 0 ? '+' : ''}${Math.round(pct)}% ${esc(label)}</span>`;
 }
 
 /** Lifetime FPS, hardware averages/peaks and the baseline-vs-recent comparison. */
@@ -778,7 +935,7 @@ function gamePerfHTML(pf) {
   }
   const groups = M('patch_badges') && pf.env_groups.length ? `<table class="tbl envtbl"><thead><tr><th>GPU driver</th><th>Runtime</th><th class="r">Sessions</th><th class="r">Avg FPS</th><th class="r">1% low</th><th>Used</th></tr></thead><tbody>${pf.env_groups.map((e) => `<tr><td>${esc(e.driver)}</td><td>${esc(e.runtime)}</td><td class="r">${e.sessions}</td><td class="r">${fmtFps(e.avg_fps)}</td><td class="r">${fmtFps(e.p1_low_fps)}</td><td class="faint">${esc(e.first === e.last ? e.first : `${e.first} – ${e.last}`)}</td></tr>`).join('')}</tbody></table>` : '';
   return `<div class="section"><div class="section-head"><h2>Performance</h2><span class="hint">${pf.sessions_with_perf} session${pf.sessions_with_perf === 1 ? '' : 's'} with telemetry</span></div>
-    <div class="card gperf">${fps ? `<div class="perf-stats">${fps}</div>` : ''}${deltaHTML}
+    <div class="card gperf">${fps ? `<div class="perf-stats" style="${balCols((fps.match(/class="pst"/g) || []).length, 110, 8)}">${fps}</div>` : ''}${deltaHTML}
       ${hw ? `<table class="tbl hwtbl"><thead><tr><th>Hardware</th><th class="r">Average</th><th class="r">Peak</th></tr></thead><tbody>${hw}</tbody></table>` : ''}
       ${groups}</div></div>`;
 }
@@ -817,17 +974,18 @@ async function fetchSessions(reset) {
 /** Experimental layout: one expandable card per session. The whole card opens
  *  its graph; the name links to the game and the actions stay on the right. */
 function sessionCard(s) {
-  const lname = LNAME[s.session_launcher || s.launcher] || s.launcher_label || '';
+  // Three facts at most: when, how long, and FPS.
+  const fps = M('avg_fps') && s.perf?.avg_fps != null
+    ? `<b>${fmtFps(s.perf.avg_fps)}</b> avg FPS${M('p1_low') && s.perf.p1_low_fps != null ? ` <span class="faint">/ ${fmtFps(s.perf.p1_low_fps)} 1% low</span>` : ''}`
+    : null;
   const meta = joinS(
-    `${esc(s.when_label || s.date_label)} – ${esc(s.end_clock || '')}`,
+    `${esc(s.when_label || s.date_label)} – ${esc(s.end_clock || '')}${sessDaysOver(s) ? `<span class="faint" data-tip="Continues past midnight"> +${sessDaysOver(s)}</span>` : ''}`,
     esc(dur(s.duration_secs)),
-    M('avg_fps') && s.perf?.avg_fps != null ? `<b>${fmtFps(s.perf.avg_fps)}</b> avg FPS` : null,
-    M('p1_low') && s.perf?.p1_low_fps != null ? `${fmtFps(s.perf.p1_low_fps)} 1% low` : null,
-    esc(lname),
+    fps,
   );
-  const acts = s.open ? '' : `<button class="btn icon sm ghost" data-split="${esc(s.id)}" data-tip="Split this session">${icon('scissors')}</button><button class="btn icon sm ghost danger" data-del="${esc(s.id)}" data-tip="Delete this session">${icon('trash')}</button>`;
+  const acts = s.open ? '' : `<button class="btn icon sm ghost" data-w data-split="${esc(s.id)}" data-tip="Split this session">${icon('scissors')}</button><button class="btn icon sm ghost danger" data-w data-del="${esc(s.id)}" data-tip="Delete this session">${icon('trash')}</button>`;
   return `<div class="srow xcard" data-sid="${esc(s.id)}" tabindex="0" role="button" aria-label="Performance of ${esc(s.game)}">
-    ${img(s.icon, 'icon-img', '', mono(s.game))}
+    ${sessIcon(s)}
     <div class="what"><div class="n"><a href="${gameHref(s.game_id)}">${esc(s.game)}</a>${s.instance ? ` <span class="faint">· ${esc(s.instance)}</span>` : ''}</div>
       <div class="d">${meta}</div>${serverChips(s.servers)}</div>
     <div class="tags">${envTags(s.env)}${s.open ? '<span class="live-badge"><span class="dot live"></span>LIVE</span>' : ''}${s.source === 'backfill' ? '<span class="tag" data-tip="Rebuilt from Sober logs">from logs</span>' : ''}</div>
@@ -839,11 +997,11 @@ function sessionRow(s) {
   if (XUI()) return sessionCard(s);
   const link = s.roblox_url ? ext(s.roblox_url, 'Roblox') : '';
   return `<div class="srow" data-sid="${esc(s.id)}">
-    ${img(s.icon, 'icon-img', '', mono(s.game))}
+    ${sessIcon(s)}
     <div class="what"><div class="n"><a href="${gameHref(s.game_id)}">${esc(s.game)}</a></div>
       <div class="d">${esc(s.game)} played for <b>${esc(durLong(s.duration_secs))}</b> from ${esc(s.time_range)} on ${esc(s.date_label)}${M('avg_fps') && s.perf?.avg_fps != null ? ` · <b>${fmtFps(s.perf.avg_fps)}</b> avg FPS` : ''}${M('p1_low') && s.perf?.p1_low_fps != null ? ` · ${fmtFps(s.perf.p1_low_fps)} 1% low` : ''}</div>${serverChips(s.servers)}</div>
     <div class="tags">${envTags(s.env)}${s.open ? '<span class="live-badge"><span class="dot live"></span>LIVE</span>' : ''}${s.source === 'backfill' ? '<span class="tag" data-tip="Rebuilt from Sober logs">backfill</span>' : ''}${pill(s.launcher)}${link}</div>
-    <div class="acts">${s.perf || s.open ? `<button class="btn icon sm ghost" data-perf="${esc(s.id)}" data-tip="Performance">${icon('pulse')}</button>` : ''}${s.open ? '' : `<button class="btn icon sm ghost" data-split="${esc(s.id)}" data-tip="Split this session">${icon('scissors')}</button><button class="btn icon sm ghost danger" data-del="${esc(s.id)}" data-tip="Delete this session">${icon('trash')}</button>`}</div>
+    <div class="acts">${s.perf || s.open ? `<button class="btn icon sm ghost" data-perf="${esc(s.id)}" data-tip="Performance">${icon('pulse')}</button>` : ''}${s.open ? '' : `<button class="btn icon sm ghost" data-w data-split="${esc(s.id)}" data-tip="Split this session">${icon('scissors')}</button><button class="btn icon sm ghost danger" data-w data-del="${esc(s.id)}" data-tip="Delete this session">${icon('trash')}</button>`}</div>
   </div>`;
 }
 
@@ -854,15 +1012,35 @@ function serverChips(list) {
   return `<div class="srv-chips"><span class="faint">on</span>${shown}${list.length > 3 ? `<span class="faint">+${list.length - 3} more</span>` : ''}</div>`;
 }
 
+/** Seconds into its local start day a session began ("YYYY-MM-DD HH:MM" + the epoch's seconds). */
+function sessStartSod(s) {
+  const [h, mi] = (s.start_local || '').slice(11, 16).split(':').map(Number);
+  return (h * 3600 + mi * 60 + (s.start % 60 || 0)) || 0;
+}
+/** Local midnights a session runs past (0 for most). */
+const sessDaysOver = (s) => Math.floor((sessStartSod(s) + s.duration_secs) / 86400);
+
+/** Local day key `n` days after "YYYY-MM-DD". */
+function dayAfter(day, n) {
+  const [y, m, d] = day.split('-').map(Number);
+  return new Date(Date.UTC(y, m - 1, d + n)).toISOString().slice(0, 10);
+}
+
 function sessionGroups(list) {
   const groups = [];
+  // Each card stays under its start day, but a day's total only counts the part
+  // played on that day (split at local midnight, like Statistics).
+  const perDay = new Map();
+  const add = (day, secs) => perDay.set(day, (perDay.get(day) || 0) + secs);
   for (const s of list) {
     const day = s.start_local.slice(0, 10);
     let g = groups[groups.length - 1];
-    if (!g || g.day !== day) { g = { day, items: [], secs: 0 }; groups.push(g); }
+    if (!g || g.day !== day) { g = { day, items: [] }; groups.push(g); }
     g.items.push(s);
-    g.secs += s.duration_secs;
+    let left = s.duration_secs, room = 86400 - sessStartSod(s), n = 0;
+    while (left > 0) { const part = Math.min(left, room); add(dayAfter(day, n), part); left -= part; room = 86400; n++; }
   }
+  for (const g of groups) g.secs = perDay.get(g.day) || 0;
   return groups.map((g) => {
     const [y, m, d] = g.day.split('-').map(Number);
     const dt = new Date(y, m - 1, d);
@@ -879,7 +1057,7 @@ async function viewSessions() {
   const srcs = XUI() ? ['', 'minecraft', ...LORDER.filter((l) => l !== 'modrinth' && l !== 'prism')] : ['', ...LORDER];
   const lopts = srcs.map((l) => `<option value="${l}" ${l === f.launcher ? 'selected' : ''}>${l ? LNAME[l] : 'All sources'}</option>`).join('');
   return `<div class="page-head"><div><h1>Sessions</h1><div class="sub" id="sess-sub"></div></div>
-      ${XUI() ? '' : `<div class="export-row"><a class="btn" href="/api/export.csv">${icon('download')}Export CSV</a><a class="btn" href="/api/export.json">${icon('download')}Export JSON</a></div>`}</div>
+      <div class="export-row">${selModeBtn()}${XUI() ? '' : `<a class="btn" href="/api/export.csv">${icon('download')}Export CSV</a><a class="btn" href="/api/export.json">${icon('download')}Export JSON</a>`}</div></div>
     <div class="filters">
       <select class="field" id="f-game">${gopts}</select>
       <select class="field" id="f-launcher">${lopts}</select>
@@ -887,13 +1065,15 @@ async function viewSessions() {
       <input class="field" type="date" id="f-to" value="${esc(f.to)}" title="To">
       <button class="btn ghost" id="f-clear">Clear</button>
     </div>
-    <div id="sess-body"></div>`;
+    <div id="sess-body"></div>
+    <div class="bulkbar" id="sess-bar"></div>`;
 }
 
 function drawSessions() {
   $('#sess-sub').textContent = `${nf.format(sessState.total)} sessions · ${dur(sessState.total_secs)} · 24-hour local time`;
   const more = sessState.offset < sessState.total ? `<div style="text-align:center;margin-top:16px"><button class="btn" id="sess-more">Load more (${nf.format(sessState.total - sessState.offset)} left)</button></div>` : '';
   $('#sess-body').innerHTML = sessState.list.length ? sessionGroups(sessState.list) + more : '<div class="card empty" style="margin-top:18px"><b>No sessions match</b>Try clearing the filters.</div>';
+  drawSessBar();
 }
 
 afterRender.sessions = () => {
@@ -919,6 +1099,15 @@ afterRender.sessions = () => {
 document.addEventListener('click', async (e) => {
   const pb = e.target.closest('[data-perf]');
   if (pb) { e.preventDefault(); togglePerf(pb.closest('.srow'), pb.dataset.perf, pb); return; }
+  // Select mode: a click on a session (not a link or button) ticks it instead.
+  if (document.body.classList.contains('sselect')) {
+    const row = e.target.closest('.srow');
+    if (row && !e.target.closest('a, button, select')) {
+      const cb = row.querySelector('[data-ssel]');
+      if (cb) { if (e.target !== cb) cb.checked = !cb.checked; sessTick(cb, e.shiftKey); }
+      return;
+    }
+  }
   // A click anywhere else on a session card (not a link or button) opens its graph.
   const card = e.target.closest('.xcard');
   if (card && !e.target.closest('a, button, input, select')) {
@@ -940,6 +1129,114 @@ document.addEventListener('click', async (e) => {
     s.disabled = true;
     try { await post(`/api/sessions/${encodeURIComponent(s.dataset.split)}/split`, { at }); perfForget(); toast('Session split in two'); render(); } catch (err) { toast(err.message, true); s.disabled = false; }
   }
+});
+
+// ---------- session select mode & bulk actions ----------
+const sessSel = new Set();
+let sessLast = null;
+
+/** The session's icon; in select mode a checkbox sits on top of it. */
+function sessIcon(s) {
+  const box = s.open ? '' : `<input type="checkbox" class="ssel" data-ssel="${esc(s.id)}" ${sessSel.has(s.id) ? 'checked' : ''} aria-label="Select session: ${esc(s.game)}, ${esc(s.when_label || s.date_label || '')}">`;
+  return `<span class="sico">${img(s.icon, 'icon-img', '', mono(s.game))}${box}</span>`;
+}
+
+const selModeBtn = () => `<button type="button" class="btn" data-w data-selmode aria-pressed="${document.body.classList.contains('sselect')}">${icon('check')}<span>${document.body.classList.contains('sselect') ? 'Done' : 'Select'}</span></button>`;
+
+/** Every session currently drawn, by id (Sessions page, game page, platform page). */
+function sessLookup(id) {
+  const pools = [sessState.list, gameData?.session_list, platData?.recent];
+  for (const p of pools) { const s = (p || []).find((x) => x.id === id); if (s) return s; }
+  return null;
+}
+const sessKind = (s) => (String(s.game_id || '').startsWith('rbx:') || s.launcher === 'roblox' ? 'roblox' : 'app');
+
+/** A checkbox changed: update the selection (shift = the whole range since the last one). */
+function sessTick(cb, shift) {
+  const id = cb.dataset.ssel;
+  const all = $$('[data-ssel]');
+  if (shift && sessLast && sessLast !== id) {
+    const a = all.findIndex((x) => x.dataset.ssel === sessLast), b = all.findIndex((x) => x.dataset.ssel === id);
+    if (a >= 0 && b >= 0) all.slice(Math.min(a, b), Math.max(a, b) + 1).forEach((x) => { x.checked = cb.checked; });
+  }
+  sessLast = id;
+  all.forEach((x) => { if (x.checked) sessSel.add(x.dataset.ssel); else sessSel.delete(x.dataset.ssel); x.closest('.srow')?.classList.toggle('picked', x.checked); });
+  drawSessBar();
+}
+
+function setSelMode(on) {
+  document.body.classList.toggle('sselect', on);
+  if (!on) { sessSel.clear(); $$('[data-ssel]').forEach((x) => { x.checked = false; x.closest('.srow')?.classList.remove('picked'); }); }
+  $$('[data-selmode]').forEach((b) => { b.setAttribute('aria-pressed', String(on)); b.querySelector('span').textContent = on ? 'Done' : 'Select'; });
+  drawSessBar();
+}
+
+function drawSessBar() {
+  const bar = $('#sess-bar');
+  if (!bar) return;
+  if (!document.body.classList.contains('sselect') || RO()) { bar.innerHTML = ''; bar.classList.remove('on'); return; }
+  const list = [...sessSel].map(sessLookup).filter(Boolean);
+  const n = list.length;
+  const games = new Set(list.map((s) => s.game_id));
+  const kinds = new Set(list.map(sessKind));
+  const secs = list.reduce((a, s) => a + (s.duration_secs || 0), 0);
+  const mergeWhy = n < 2 ? 'Pick at least two sessions' : games.size > 1 ? 'Merge only combines sessions of one game' : '';
+  const moveWhy = !n ? 'Pick sessions first' : kinds.size > 1 ? 'Pick only app sessions or only Roblox sessions' : '';
+  const btn = (a, label, ic, why = '', cls = '') => `<span ${why ? `data-tip="${esc(why)}"` : ''}><button type="button" class="btn sm ${cls}" data-sbulk="${a}" ${why ? 'disabled' : ''}>${icon(ic)}${label}</button></span>`;
+  bar.classList.add('on');
+  bar.innerHTML = `<div class="bb-in" role="toolbar" aria-label="Selected sessions"><b>${n ? plural(n, 'session') + ' selected' : 'Select sessions'}</b>${n ? `<span class="faint">${esc(dur(secs))}</span>` : '<span class="faint">click cards, shift-click for a range</span>'}<span class="grow"></span>
+    ${btn('delete', 'Delete', 'trash', n ? '' : 'Pick sessions first', 'danger')}${btn('reassign', 'Reassign to game…', 'arrow', moveWhy)}${btn('merge', 'Merge', 'merge', mergeWhy)}
+    <button type="button" class="btn sm ghost" data-selmode>Done</button></div>`;
+}
+
+/** Game picker for "Reassign to…" and "Merge into…": a filter box over a list. */
+async function pickGame(title, games, ok = 'Continue') {
+  if (!games.length) { toast('No other game to pick', true); return null; }
+  const opts = games.map((g) => `<option value="${esc(g.id)}">${esc(g.name)}${g.total_secs != null ? ` · ${esc(hrs(g.total_secs))}` : ''}</option>`).join('');
+  return modal({
+    title, ok,
+    body: `<label class="mlabel">Filter<input class="field" type="search" id="pick-q" placeholder="Type to filter…" autocomplete="off"></label>
+      <label class="mlabel">Game<select class="field" id="pick-g" size="8">${opts}</select></label>`,
+    onOpen: (box) => {
+      const sel = $('#pick-g', box);
+      sel.selectedIndex = 0;
+      $('#pick-q', box).addEventListener('input', (e) => {
+        const q = e.target.value.toLowerCase();
+        let first = null;
+        [...sel.options].forEach((o) => { o.hidden = !!q && !o.text.toLowerCase().includes(q); if (!o.hidden && !first) first = o; });
+        if (first && sel.selectedOptions[0]?.hidden !== false) first.selected = true;
+      });
+      sel.addEventListener('dblclick', () => $('[data-m="1"]', box).click());
+    },
+    validate: (box) => !!$('#pick-g', box).value,
+    collect: (box) => $('#pick-g', box).value,
+  });
+}
+
+async function sessBulk(action) {
+  const ids = [...sessSel];
+  const list = ids.map(sessLookup).filter(Boolean);
+  if (!ids.length) return;
+  const body = { action, ids };
+  if (action === 'reassign') {
+    const kind = sessKind(list[0] || {});
+    const own = new Set(list.map((s) => s.game_id));
+    const games = (await allGames().catch(() => [])).filter((g) => g.kind !== 'rollup' && (kind === 'roblox' ? g.kind === 'roblox' : g.kind !== 'roblox') && !(own.size === 1 && own.has(g.id)))
+      .sort((a, b) => a.name.localeCompare(b.name));
+    const into = await pickGame(`Reassign ${plural(ids.length, 'session')} to…`, games);
+    if (!into) return;
+    body.into_game = into;
+  }
+  const title = { delete: `Delete ${plural(ids.length, 'session')}?`, reassign: `Reassign ${plural(ids.length, 'session')}`, merge: `Merge ${plural(ids.length, 'session')} into one` }[action];
+  const verb = { delete: 'Delete', reassign: 'Reassign', merge: 'Merge' }[action];
+  await previewApply('/api/sessions/bulk', body, { title, verb, danger: action === 'delete', done: () => { sessSel.clear(); afterMutation(); } });
+}
+
+document.addEventListener('click', (e) => {
+  const m = e.target.closest('[data-selmode]');
+  if (m) { e.preventDefault(); setSelMode(!document.body.classList.contains('sselect')); return; }
+  const b = e.target.closest('[data-sbulk]');
+  if (b && !b.disabled) sessBulk(b.dataset.sbulk);
 });
 
 // ---------- session telemetry ----------
@@ -1045,7 +1342,8 @@ function drawPerf(box) {
   const rows = t.timeline || [];
   SERIES = SERIES_ALL.filter((sr) => M(sr.m) && (!sr.pu || PU()));
   const off = perfOff();
-  const stat = (key, k, v, s) => (M(key) ? `<div class="pst"><span class="k">${k}</span><span class="v">${v}</span>${s ? `<span class="s">${s}</span>` : ''}</div>` : '');
+  // A metric this session never recorded gets no card (Avg FPS always stays, with a plain note).
+  const stat = (key, k, v, s) => (M(key) && (v !== '—' || key === 'avg_fps') ? `<div class="pst"><span class="k">${k}</span><span class="v">${v === '—' ? '<span class="faint" style="font-size:13px;font-weight:500">No FPS data yet</span>' : v}</span>${s && v !== '—' ? `<span class="s">${s}</span>` : ''}</div>` : '');
   const exact = p.mango_ingested ? 'exact, from the MangoHud log' : (p.fps_sample_count ? `${nf.format(p.fps_sample_count)} samples` : 'no FPS source');
   const pk = (avg, peak, f) => joinS(avg != null ? `avg ${f(avg)}` : null, peak != null ? `peak ${f(peak)}` : null);
   const stats = stat('avg_fps', 'Avg FPS', fmtFps(p.avg_fps), exact)
@@ -1072,12 +1370,13 @@ function drawPerf(box) {
       <button data-pmode="unfiltered" class="${unf ? 'on' : ''}" ${canUnf ? 'data-tip="Every MangoHud row, stalls and menu bursts included"' : `disabled data-tip="${esc(why)}"`}>Unfiltered</button></div>`;
   const bucket = rows.length ? rows[0].bucket_secs : 0;
   const hint = rows.length ? joinS(`${nf.format(rows.length)} points`, bucket ? `${bucket}s buckets` : null,
-    PU() && unf && t.unfiltered_source ? `${nf.format(t.unfiltered_source.rows)} log rows from ${t.unfiltered_source.files} file${t.unfiltered_source.files === 1 ? '' : 's'}` : null, 'hover for values') : '';
+    PU() && unf && t.unfiltered_source ? `${nf.format(t.unfiltered_source.rows)} log rows from ${t.unfiltered_source.files} file${t.unfiltered_source.files === 1 ? '' : 's'}` : null) : '';
   const chart = M('session_chart') ? `<div class="perf-chart-head"><div class="legend">${pills}</div><div class="pch-r"><span class="hint">${hint}</span>${modes}</div></div>
     ${rows.length ? perfChart(t, off) : `<div class="empty" style="padding:18px"><b>No telemetry for this session</b>${t.open ? 'Samples appear here within a few seconds.' : 'Sessions rebuilt from logs and older sessions have none.'}</div>`}` : '';
   const srv = (t.servers || []).length ? `<div class="perf-srv"><span class="lbl">Servers</span>${t.servers.map((x) => `<span class="srv-chip">${esc(x.label)} <span class="faint">${esc(dur(x.duration_secs))}${M('avg_fps') && x.avg_fps != null ? ` · ${fmtFps(x.avg_fps)} FPS` : ''}</span></span>`).join('')}</div>` : '';
   // The graph leads in the Experimental layout; the classic one keeps stats first.
-  box.innerHTML = XUI() ? `${chart}${env}${srv}<div class="perf-stats">${stats}</div>` : `${env}${srv}<div class="perf-stats">${stats}</div>${chart}`;
+  const grid = `<div class="perf-stats" style="${balCols((stats.match(/class="pst"/g) || []).length, 110, 8)}">${stats}</div>`;
+  box.innerHTML = XUI() ? `${chart}${env}${srv}${grid}` : `${env}${srv}${grid}${chart}`;
   if (!box._bound) {
     // Bound once per box: redraws replace the contents, not the box.
     box._bound = true;
@@ -1233,57 +1532,513 @@ function bindPerfHover(box) {
   });
 }
 
+// ---------- artwork panel & tags (game page, Manage) ----------
+const ART_KINDS = [['icon', 'Icon', 'square'], ['cover', 'Cover', 'portrait 2:3'], ['banner', 'Banner', '16:9']];
+const ART_LABEL = { icon: 'Icon', cover: 'Cover', banner: 'Banner' };
+const ART_SRC = { custom: 'Custom', 'steam-local': 'Steam (local)', lutris: 'Lutris', heroic: 'Heroic', flatpak: 'Flatpak', 'steam-cdn': 'Steam store', roblox: 'Roblox', steamgriddb: 'SteamGridDB', none: 'None' };
+const artCache = new Map();
+/** Only pb-track's own images are ever shown: anything not served from this origin is dropped. */
+const localUrl = (u) => (typeof u === 'string' && u.startsWith('/') && !u.startsWith('//') ? u : null);
+
+function artSlotHTML(g, kind, label, ratio, s) {
+  const url = localUrl(s ? s.url : g[kind]);
+  const st = s?.status;
+  const badge = s ? `${s.source ? `<span class="tag">${esc(ART_SRC[s.source] || s.source)}</span>` : ''}${st ? `<span class="badge ${st === 'ok' ? 'ok' : 'warn'}">${esc(st)}</span>` : ''}${s.custom && s.source !== 'custom' ? '<span class="badge">custom</span>' : ''}` : '';
+  const id = esc(g.id);
+  return `<div class="aslot k-${kind}"><div class="aprev">${url ? img(url, '', `${label} of ${g.name}`, mono(g.name, kind === 'banner')) : '<span class="faint">No image</span>'}</div>
+    <div class="ameta"><div class="arow"><b>${label}</b><span class="faint">${ratio}</span></div><div class="arow">${badge}</div>
+      ${s?.error ? `<div class="aerr">${esc(s.error)}</div>` : ''}${s?.fetched_label ? `<div class="faint">checked ${esc(s.fetched_label)}</div>` : ''}${s && s.real === false && !s.error ? '<div class="faint">monogram placeholder</div>' : ''}
+      <div class="abtns" data-w>
+        <button type="button" class="btn sm" data-upload="${id}" data-kind="${kind}">${icon('upload')}Upload</button>
+        <button type="button" class="btn sm" data-arturl="${id}" data-kind="${kind}">${icon('link')}Use URL</button>
+        ${s?.custom ? `<button type="button" class="btn sm" data-artreset="${id}" data-kind="${kind}">${icon('undo')}Reset to auto</button>` : ''}
+        <button type="button" class="btn sm ghost" data-artpull="${id}" data-tip="Look for this image again, now">${icon('refresh')}Re-pull</button>
+      </div></div></div>`;
+}
+
+function artPanelHTML(g, a) {
+  const slots = a?.slots || {};
+  return `<div class="section-head"><h2>Artwork</h2><span class="hint">${a ? 'Cached locally · served by pb-track only' : (a === null ? 'Artwork details need a newer pb-track server' : 'Loading…')}</span></div>
+    <div class="card art-panel">${ART_KINDS.map(([k, l, r]) => artSlotHTML(g, k, l, r, slots[k])).join('')}</div>`;
+}
+
+async function loadArtPanel(g) {
+  const a = await apiSoft(`/api/artwork/${encodeURIComponent(g.id)}`);
+  artCache.set(g.id, a);
+  const el = $('#art-sec');
+  if (el && gameData?.id === g.id) el.innerHTML = artPanelHTML(g, a);
+}
+
+/** After a background re-pull, look again a couple of times. */
+function artRecheck(id) {
+  [3500, 9000].forEach((ms) => setTimeout(() => { if (gameData?.id === id && $('#art-sec')) loadArtPanel(gameData); }, ms));
+}
+
+document.addEventListener('click', async (e) => {
+  const u = e.target.closest('[data-arturl]');
+  const r = e.target.closest('[data-artreset]');
+  const p = e.target.closest('[data-artpull]');
+  const b = u || r || p;
+  if (!b || b.disabled) return;
+  const id = b.dataset.arturl || b.dataset.artreset || b.dataset.artpull;
+  const kind = b.dataset.kind || null;
+  if (u) {
+    // The server downloads it: the browser never loads the address itself.
+    const url = await modal({
+      title: `Use an image URL for the ${ART_LABEL[kind].toLowerCase()}`, ok: 'Download',
+      body: `<label class="mlabel">Image address (http or https)<input class="field" type="url" id="art-url" placeholder="https://example.org/cover.png" autocomplete="off"></label>
+        <p class="faint">pb-track downloads it on the server (up to 15 MB, must be an image) and keeps a local copy. It is not previewed here.</p>`,
+      validate: (box) => { const ok = /^https?:\/\/\S+$/i.test($('#art-url', box).value.trim()); if (!ok) $('#art-url', box).setAttribute('aria-invalid', 'true'); return ok; },
+      collect: (box) => $('#art-url', box).value.trim(),
+    });
+    if (!url) return;
+    b.disabled = true;
+    try { await post('/api/artwork/url', { id, kind, url }); toast(`${ART_LABEL[kind]} downloaded`); artCache.delete(id); afterMutation(); } catch (err) { toast(err.message, true); b.disabled = false; }
+    return;
+  }
+  b.disabled = true;
+  try {
+    if (r) { await post('/api/artwork/reset', { id, kind }); toast(`${ART_LABEL[kind] || 'Artwork'} reset to automatic`); artCache.delete(id); afterMutation(); }
+    else { const res = await post('/api/artwork/refresh', { ids: [id], force: true }); toast(res.started === false ? 'A refresh is already running' : 'Re-pulling artwork in the background…'); artRecheck(id); b.disabled = false; }
+  } catch (err) { toast(err.message, true); b.disabled = false; }
+});
+
+/** Tags of one game as chips; × removes, “+ Tag” adds (user tags). */
+function tagChips(id, tags) {
+  const t = tags || [];
+  return `<span class="tchips">${t.map((x) => `<span class="tchip">${esc(x)}<button type="button" class="tx" data-w data-untag="${esc(id)}" data-tag="${esc(x)}" aria-label="Remove tag ${esc(x)}">×</button></span>`).join('')}<button type="button" class="tchip add" data-w data-addtag="${esc(id)}">+ Tag</button></span>`;
+}
+
+let tagList = null;
+async function knownTags() {
+  if (!tagList) tagList = ((await apiSoft('/api/tags')) || {}).tags || [];
+  return tagList;
+}
+
+async function askTag(title, ok = 'Add', suggest) {
+  const tags = suggest || (await knownTags()).map((t) => t.tag);
+  return modal({
+    title, ok,
+    body: `<label class="mlabel">Tag<input class="field" id="tag-in" list="tag-dl" maxlength="40" placeholder="e.g. Roguelike" autocomplete="off"></label><datalist id="tag-dl">${tags.map((t) => `<option value="${esc(t)}">`).join('')}</datalist>`,
+    validate: (box) => !!$('#tag-in', box).value.trim(),
+    collect: (box) => $('#tag-in', box).value.trim(),
+  });
+}
+
+document.addEventListener('click', async (e) => {
+  const a = e.target.closest('[data-addtag]');
+  const x = e.target.closest('[data-untag]');
+  if (!a && !x) return;
+  e.preventDefault();
+  e.stopPropagation();
+  const id = (a || x).dataset.addtag || x.dataset.untag;
+  const tag = a ? await askTag('Add a tag') : x.dataset.tag;
+  if (!tag) return;
+  try {
+    await post('/api/games/tags', { ids: [id], add: a ? [tag] : [], remove: a ? [] : [tag] });
+    tagList = null;
+    toast(a ? `Tagged “${tag}”` : `Removed “${tag}”`);
+    afterMutation();
+  } catch (err) { toast(err.message, true); }
+});
+
 // ---------- manage ----------
+let mgData = null;
+const mgSel = new Set();
+let mgLast = null;
+let mgVerify = null; // last DB verify result
+let impFile = null; // bundle picked for import
+let impResult = null; // dry run / apply result
+const MG_FILTERS = [['all', 'All'], ['zero', 'Zero-hour'], ['short', 'Under 5 min'], ['helper', 'Helpers'], ['no_art', 'No artwork'], ['hidden', 'Hidden'], ['ignored', 'Ignored'], ['merged', 'Merged']];
+const BULK_LABEL = { ignore: 'Ignore', unignore: 'Unignore', hide: 'Hide', unhide: 'Unhide', merge: 'Merge', art: 'Re-pull artwork', tag: 'Add tag', untag: 'Remove tag' };
+
+/** Flags from the server, or worked out here for an older one. */
+const mgFlags = (a) => a.flags || { zero: !a.total_secs, short: a.total_secs > 0 && a.total_secs < 300, helper: false, no_art: a.has_art === false };
+function mgMatch(a, f) {
+  const fl = mgFlags(a);
+  switch (f) {
+    case 'zero': return !!fl.zero;
+    case 'short': return !!fl.short && !fl.zero; // the server's `short` includes zero-time games
+    case 'helper': return !!fl.helper;
+    case 'no_art': return !!fl.no_art;
+    case 'hidden': return !!a.hidden;
+    case 'ignored': return !!a.ignored;
+    case 'merged': return (a.merged_from || []).length > 0;
+    default: return true;
+  }
+}
+
+function mgVisible() {
+  const q = prefs.get('mgQ', '').trim().toLowerCase();
+  const f = prefs.get('mgF', 'all');
+  const kind = prefs.get('mgKind', '');
+  const st = prefs.get('mgSort', { k: 'total_secs', d: -1 });
+  const rows = mgData.rows.filter((a) => (!kind || a.kind === kind) && mgMatch(a, f)
+    && (!q || [a.name, a.raw_name, a.id, a.exe_path, ...(a.tags || [])].some((x) => String(x || '').toLowerCase().includes(q))));
+  const key = { name: (a) => a.name.toLowerCase(), launcher: (a) => a.launcher || '', total_secs: (a) => a.total_secs || 0, sessions: (a) => a.sessions || 0, last: (a) => a.last_played || 0 }[st.k] || ((a) => a.total_secs || 0);
+  return rows.sort((a, b) => { const x = key(a), y = key(b); return (typeof x === 'string' ? x.localeCompare(y) : x - y) * st.d || (b.total_secs || 0) - (a.total_secs || 0); });
+}
+
+function mgChips() {
+  const f = prefs.get('mgF', 'all');
+  const kind = prefs.get('mgKind', '');
+  const base = mgData.rows.filter((a) => !kind || a.kind === kind);
+  return MG_FILTERS.map(([k, l]) => `<button type="button" class="fchip ${k === f ? 'on' : ''}" data-mgf="${k}" aria-pressed="${k === f}">${l}<span class="n">${nf.format(base.filter((a) => mgMatch(a, k)).length)}</span></button>`).join('');
+}
+
+function mgStatus(a) {
+  const fl = mgFlags(a);
+  const b = [];
+  if (a.ignored) b.push('<span class="badge warn">ignored</span>');
+  if (a.hidden) b.push('<span class="badge">hidden</span>');
+  if ((a.merged_from || []).length) b.push(`<span class="badge" data-tip="${tipEsc(`Merged: ${a.merged_from.join(', ')}`)}">merged ${a.merged_from.length}</span>`);
+  if (fl.helper) b.push('<span class="badge warn" data-tip="Looks like a launcher, helper, crash handler or updater">helper</span>');
+  if (fl.zero) b.push('<span class="tag">0h</span>');
+  else if (fl.short) b.push('<span class="tag">&lt;5m</span>');
+  if (fl.no_art) b.push('<span class="tag">no art</span>');
+  return b.join(' ');
+}
+
+function mgTable() {
+  const rows = mgVisible();
+  if (!rows.length) return `<div class="empty"><b>${mgData.rows.length ? 'Nothing matches' : 'Nothing discovered yet'}</b>${mgData.rows.length ? 'Try another filter or search.' : 'Games appear here once you play them.'}</div>`;
+  const st = prefs.get('mgSort', { k: 'total_secs', d: -1 });
+  const allOn = rows.every((r) => mgSel.has(r.id));
+  const th = (k, l, r = false) => `<th class="sortable ${r ? 'r' : ''}" data-mgsort="${k}" tabindex="0" aria-sort="${st.k === k ? (st.d < 0 ? 'descending' : 'ascending') : 'none'}">${l}${st.k === k ? `<span class="arr">${st.d < 0 ? '↓' : '↑'}</span>` : ''}</th>`;
+  const ro = RO();
+  return `<div class="tbl-wrap"><table class="tbl xtbl mgtbl"><thead><tr>
+      <th class="ck" data-w><input type="checkbox" id="mg-all" ${allOn ? 'checked' : ''} aria-label="Select all ${rows.length} visible"></th>
+      ${th('name', 'Name')}${th('launcher', 'Source')}<th>Tags</th>${th('total_secs', 'Total', true)}${th('sessions', 'Sessions', true)}${th('last', 'Last played')}<th>Status</th><th></th></tr></thead><tbody>
+    ${rows.map((a) => {
+      const on = mgSel.has(a.id);
+      const sub = a.kind === 'roblox' ? (a.place_ids || []).map((p) => `place ${p}`).join(' · ') : (a.exe_path || a.raw_name || a.id);
+      return `<tr class="mg-row ${a.ignored || a.hidden ? 'ignored' : ''} ${on ? 'picked' : ''}" data-id="${esc(a.id)}">
+        <td class="ck" data-w><input type="checkbox" data-mgsel="${esc(a.id)}" ${on ? 'checked' : ''} aria-label="Select ${esc(a.name)}"></td>
+        <td><div class="gname">${img(a.icon, 'icon-img', '', mono(a.name))}<div class="mg-nm">${ro ? `<div class="mg-name">${esc(a.name)}</div>` : `<input class="field" data-alias="${esc(a.id)}" value="${esc(a.name)}" data-orig="${esc(a.name)}" placeholder="${esc(a.raw_name || '')}" aria-label="Display name of ${esc(a.name)}">`}
+          <div class="mg-path" title="${esc(sub)}"><bdi>${esc(sub)}</bdi></div></div></div></td>
+        <td>${pill(a.launcher, a.runner)}</td>
+        <td class="mg-tags">${tagChips(a.id, a.tags)}</td>
+        <td class="r"><b>${hrs(a.total_secs)}</b></td><td class="r">${nf.format(a.sessions || 0)}</td>
+        <td class="muted">${esc(a.last_played_label || '—')}</td>
+        <td class="mg-st">${mgStatus(a)}</td>
+        <td class="r"><a class="btn sm ghost" href="${gameHref(a.id)}" aria-label="Open ${esc(a.name)}">${icon('chev-r')}</a></td></tr>`;
+    }).join('')}</tbody></table></div>`;
+}
+
+function mgBarHTML() {
+  if (!mgSel.size || RO()) return '';
+  const sel = mgData.rows.filter((r) => mgSel.has(r.id));
+  const kinds = new Set(sel.map((r) => r.kind));
+  const secs = sel.reduce((a, r) => a + (r.total_secs || 0), 0);
+  const mergeWhy = sel.length < 1 ? '' : kinds.size > 1 ? 'Pick only executables or only Roblox experiences' : '';
+  const b = (a, ic, why = '') => `<span ${why ? `data-tip="${esc(why)}"` : ''}><button type="button" class="btn sm" data-bulk="${a}" ${why ? 'disabled' : ''}>${icon(ic)}${a === 'merge' ? 'Merge into…' : BULK_LABEL[a]}</button></span>`;
+  return `<div class="bb-in" role="toolbar" aria-label="Selected games"><b>${plural(sel.length, 'game')} selected</b><span class="faint">${hrs(secs)}</span><span class="grow"></span>
+    ${b('ignore', 'eye-off')}${b('unignore', 'refresh')}${b('hide', 'eye-off')}${b('unhide', 'grid')}${b('merge', 'merge', mergeWhy)}${b('art', 'image')}${b('tag', 'tag')}${b('untag', 'tag')}
+    <button type="button" class="btn sm ghost" data-bulk-clear>Clear</button></div>`;
+}
+
+/** Selection changed: tick boxes, row highlight, header box and bar, without a redraw. */
+function mgSync() {
+  $$('[data-mgsel]').forEach((c) => { c.checked = mgSel.has(c.dataset.mgsel); c.closest('tr').classList.toggle('picked', c.checked); });
+  const all = $('#mg-all');
+  if (all) {
+    const vis = $$('[data-mgsel]');
+    const n = vis.filter((c) => c.checked).length;
+    all.checked = vis.length > 0 && n === vis.length;
+    all.indeterminate = n > 0 && n < vis.length;
+  }
+  const bar = $('#mg-bar');
+  if (bar) { bar.innerHTML = mgBarHTML(); bar.classList.toggle('on', !!bar.innerHTML); }
+}
+
+async function mgBulk(action) {
+  const ids = [...mgSel];
+  if (!ids.length) return;
+  const sel = mgData.rows.filter((r) => mgSel.has(r.id));
+  const body = { action, ids };
+  if (action === 'merge') {
+    const kind = sel[0].kind;
+    const cands = mgData.rows.filter((r) => r.kind === kind && !mgSel.has(r.id) && !r.ignored).sort((a, b) => (b.total_secs || 0) - (a.total_secs || 0));
+    const into = await pickGame(`Merge ${plural(ids.length, 'game')} into…`, cands);
+    if (!into) return;
+    body.into = into;
+  }
+  if (action === 'tag' || action === 'untag') {
+    const own = [...new Set(sel.flatMap((r) => r.tags || []))];
+    const tag = await askTag(action === 'tag' ? `Tag ${plural(ids.length, 'game')}` : `Remove a tag from ${plural(ids.length, 'game')}`, 'Preview', action === 'untag' ? own : undefined);
+    if (!tag) return;
+    body.tag = tag;
+  }
+  const title = action === 'merge' ? `Merge into ${mgData.rows.find((r) => r.id === body.into)?.name || body.into}` : `${BULK_LABEL[action]}: ${plural(ids.length, 'game')}${body.tag ? ` · “${body.tag}”` : ''}`;
+  await previewApply('/api/bulk', body, { title, verb: BULK_LABEL[action], danger: action === 'merge' || action === 'ignore', done: () => { mgSel.clear(); tagList = null; afterMutation(); } });
+}
+
+// Rules ----------------------------------------------------------------
+const RULE_KINDS = [['merge', 'Merge into'], ['ignore', 'Ignore'], ['hide', 'Hide'], ['tag', 'Tag']];
+function ruleTargetHTML(kind) {
+  if (kind === 'merge') return `<select class="field sm" id="rule-target" aria-label="Merge target"><option value="">Pick a game…</option>${[...mgData.rows].sort((a, b) => a.name.localeCompare(b.name)).map((a) => `<option value="${esc(a.id)}">${esc(a.name)}</option>`).join('')}</select>`;
+  if (kind === 'tag') return '<input class="field sm" id="rule-target" maxlength="40" placeholder="Tag" aria-label="Tag to add">';
+  return '';
+}
+function rulesHTML() {
+  const rules = mgData.rules;
+  if (rules == null) return '<div class="empty"><b>Rules need a newer pb-track server</b>Update the backend to add reusable merge / ignore rules.</div>';
+  const list = rules.length ? `<div class="tbl-wrap"><table class="tbl xtbl"><thead><tr><th>Rule</th><th>Target</th><th class="r">Hits</th><th>Applied</th><th data-w>On</th><th data-w></th></tr></thead><tbody>
+    ${rules.map((r) => `<tr class="${r.enabled ? '' : 'ignored'}"><td><span class="badge">${esc(r.kind)}</span> <code class="mono">${esc(r.pattern)}</code></td>
+      <td>${esc(r.target_name || r.target || '—')}</td><td class="r">${nf.format(r.hits || 0)}</td><td class="muted">${esc(r.applied_label || 'never')}</td>
+      <td data-w><label class="toggle"><input type="checkbox" data-rule-en="${esc(r.id)}" ${r.enabled ? 'checked' : ''} aria-label="Rule ${esc(r.pattern)} enabled"><span class="sw"></span></label></td>
+      <td class="r" data-w><button type="button" class="btn icon sm ghost danger" data-rule-del="${esc(r.id)}" aria-label="Delete rule ${esc(r.pattern)}">${icon('trash')}</button></td></tr>`).join('')}</tbody></table></div>`
+    : '<div class="empty" style="padding:18px"><b>No rules yet</b>A rule acts on every game whose key or name matches, now and when new games are found.</div>';
+  const kind = prefs.get('ruleKind', 'ignore');
+  return `${list}<div class="rule-form" data-w>
+      <select class="field sm" id="rule-kind" aria-label="Rule kind">${RULE_KINDS.map(([k, l]) => `<option value="${k}" ${k === kind ? 'selected' : ''}>${l}</option>`).join('')}</select>
+      <input class="field sm mono" id="rule-pat" placeholder="glob, e.g. *crashhandler*" aria-label="Pattern (case-insensitive glob over key and name)">
+      <span id="rule-tw">${ruleTargetHTML(kind)}</span>
+      <button type="button" class="btn sm" id="rule-add">Add rule</button><span class="grow"></span>
+      <button type="button" class="btn sm primary" id="rules-apply">Preview &amp; apply rules</button></div>`;
+}
+
+// Ops log --------------------------------------------------------------
+function opsHTML() {
+  const ops = mgData.ops;
+  if (ops == null) return '<div class="empty"><b>Operations log needs a newer pb-track server</b></div>';
+  if (!ops.length) return '<div class="empty" style="padding:18px"><b>No operations yet</b>Bulk changes show up here, with Undo.</div>';
+  return `<div class="oplist">${ops.map((o) => `<div class="op ${o.undone_at_label ? 'undone' : ''}"><div class="op-t"><b>${esc(o.summary || o.action)}</b>
+      <span class="faint">${esc(joinS(o.at_label, o.action, o.snapshot ? `snapshot ${o.snapshot}` : null))}</span></div>
+      ${o.undone_at_label ? `<span class="badge">undone ${esc(o.undone_at_label)}</span>` : o.can_undo ? `<button type="button" class="btn sm" data-w data-undo="${esc(o.id)}">${icon('undo')}Undo</button>` : '<span class="faint">no undo</span>'}</div>`).join('')}</div>`;
+}
+
+// Database -------------------------------------------------------------
+async function loadDbPanel() {
+  const el = $('#mg-db');
+  if (!el) return;
+  const d = await apiSoft('/api/db/status');
+  if (!$('#mg-db')) return;
+  if (!d) { el.innerHTML = '<div class="empty"><b>Database status unavailable</b>Needs a newer pb-track server.</div>'; return; }
+  const c = d.counts || {};
+  const kv = (k, v) => (v == null || v === '' ? '' : `<div><dt>${k}</dt><dd>${v}</dd></div>`);
+  const bk = d.backups || [];
+  el.innerHTML = `<dl class="kv">${kv('File', `<code class="mono">${esc(d.path)}</code>`)}${kv('Size', esc(joinS(fmtBytes(d.size), d.wal_size ? `WAL ${fmtBytes(d.wal_size)}` : null)))}
+      ${kv('Schema', esc(joinS(d.schema != null ? `v${d.schema}` : null, d.sqlite_version ? `SQLite ${d.sqlite_version}` : null)))}
+      ${kv('Rows', esc(joinS(c.games != null ? plural(c.games, 'game') : null, c.sessions != null ? plural(c.sessions, 'session') : null, c.roblox_sessions != null ? `${nf.format(c.roblox_sessions)} Roblox` : null, c.server_sessions != null ? `${nf.format(c.server_sessions)} server` : null, c.telemetry_rows != null ? `${nf.format(c.telemetry_rows)} telemetry` : null)))}
+      ${kv('Last backup', esc(d.last_backup_label || 'none yet'))}${kv('Schedule', esc(d.backup_enabled === false ? 'weekly backups off' : joinS(d.interval_days ? `every ${plural(d.interval_days, 'day')}` : null, d.keep ? `keep ${d.keep}` : null)))}</dl>
+    <div class="btn-row"><button type="button" class="btn sm" id="db-verify">${icon('check')}Verify</button><button type="button" class="btn sm" data-w id="db-backup">${icon('db')}Back up now</button></div>
+    <div id="db-verify-out">${verifyHTML()}</div>
+    ${bk.length ? `<details class="bk"><summary>${plural(bk.length, 'backup')}</summary><table class="tbl"><tbody>${bk.map((b) => `<tr><td class="mono">${esc(b.name)}</td><td><span class="badge">${esc(b.kind)}</span></td><td class="r">${fmtBytes(b.size)}</td><td class="muted">${esc(b.at_label)}</td></tr>`).join('')}</tbody></table></details>` : ''}`;
+}
+
+function verifyHTML() {
+  const v = mgVerify;
+  if (!v) return '';
+  const integ = v.integrity === 'ok' ? 'integrity ok' : `${(v.integrity || []).length} integrity problem(s)`;
+  const orph = Object.entries(v.orphans || {}).filter(([, n]) => n > 0);
+  return `<div class="verify ${v.ok ? 'ok' : 'bad'}"><b>${v.ok ? 'Database looks healthy' : 'Problems found'}</b><span class="faint">${esc(joinS(integ, `${(v.foreign_keys || []).length} foreign-key issue(s)`, orph.length ? orph.map(([t, n]) => `${n} orphan ${t}`).join(', ') : 'no orphans', v.checked_label))}</span>
+    ${Array.isArray(v.integrity) ? v.integrity.slice(0, 8).map((x) => `<div class="mono faint">${esc(x)}</div>`).join('') : ''}${(v.foreign_keys || []).slice(0, 8).map((x) => `<div class="mono faint">${esc(typeof x === 'string' ? x : JSON.stringify(x))}</div>`).join('')}</div>`;
+}
+
+// Import & export --------------------------------------------------------
+function impHTML() {
+  const r = impResult;
+  if (!r) return impFile ? `<div class="faint">${esc(impFile.name)} · ${fmtBytes(impFile.size)}</div>` : '';
+  if (r.busy) return `<div class="perf-loading"><span class="spin"></span>${esc(r.busy)}</div>`;
+  if (r.error) return `<div class="warnbox">${esc(r.error)}</div>`;
+  const m = r.manifest || {}, inc = r.incoming || {}, cur = r.current || {};
+  const row = (k, a, b, f = (x) => (x == null ? '—' : nf.format(x))) => `<tr><td>${k}</td><td class="r">${f(a)}</td><td class="r">${f(b)}</td></tr>`;
+  const hr = (x) => (x == null ? '—' : `${fmt1(x)}h`);
+  const about = joinS(m.app_version ? `pb-track ${m.app_version}` : null, m.schema != null ? `schema v${m.schema}` : null, m.files != null ? plural(m.files, 'file') : null);
+  return `<div class="imp">
+    <div class="faint"${about ? ` data-tip="${esc(about)}"` : ''}>${esc(joinS(impFile?.name, m.created_label ? `made ${m.created_label}` : null, m.media_files != null ? `${nf.format(m.media_files)} images` : null))}</div>
+    <table class="tbl"><thead><tr><th></th><th class="r">In bundle</th><th class="r">Here now</th></tr></thead><tbody>${row('Games', inc.games, cur.games)}${row('Sessions', inc.sessions, cur.sessions)}${row('Hours', inc.hours, cur.hours, hr)}</tbody></table>
+    ${(r.warnings || []).length ? `<div class="warnbox">${r.warnings.map((w) => `<div>${esc(w)}</div>`).join('')}</div>` : ''}
+    ${r.dry_run ? `<div class="btn-row"><span class="faint">Dry run · nothing changed yet · mode <b>${esc(r.mode)}</b></span><span class="grow"></span><button type="button" class="btn sm ${r.mode === 'replace' ? 'danger-solid' : 'primary'}" id="imp-apply">Apply import</button></div>`
+      : `<div class="verify ok"><b>Imported</b><span class="faint">${esc(joinS((r.applied || []).join(', '), r.backup ? `previous data saved as ${r.backup}` : null))}</span></div>`}</div>`;
+}
+
+async function bundleImport(dry) {
+  const q = new URLSearchParams({ mode: prefs.get('impMode', 'merge'), config: $('#imp-config')?.checked === false ? '0' : '1', media: $('#imp-media')?.checked === false ? '0' : '1' });
+  // The dry run never forces, so the server reports a bundle with fewer sessions as a warning;
+  // force=1 is only sent for the apply the user has confirmed.
+  if (dry) q.set('dry_run', '1');
+  q.set('force', dry ? '0' : '1');
+  return api('/api/bundle/import?' + q, { method: 'POST', headers: { 'Content-Type': 'application/x-tar' }, body: impFile });
+}
+
+function drawImp() { const el = $('#imp-out'); if (el) el.innerHTML = impHTML(); }
+
+async function runImport(dry) {
+  if (!impFile) return;
+  impResult = { busy: dry ? 'Uploading and checking the bundle…' : 'Importing…' };
+  drawImp();
+  try { impResult = await bundleImport(dry); } catch (e) { impResult = { error: e.status === 404 ? 'Import needs a newer pb-track server.' : e.message }; }
+  drawImp();
+  if (!dry && impResult && !impResult.error) { toast('Import finished'); swrCache.clear(); gamesCache = null; }
+}
+
+/** " · 12 icons, 8 covers, 10 banners cached" from /api/manage `media`: an object {icon, cover, banner}, or an older [icons, banners] / [icons, covers, banners] array. */
+function mediaHint(md) {
+  if (!md) return '';
+  const o = Array.isArray(md) ? (md.length >= 3 ? { icon: md[0], cover: md[1], banner: md[2] } : { icon: md[0], banner: md[1] }) : md;
+  const parts = [['icon', 'icons'], ['cover', 'covers'], ['banner', 'banners']].filter(([k]) => o[k] != null).map(([k, w]) => `${nf.format(o[k])} ${w}`);
+  return parts.length ? ` · ${parts.join(', ')} cached` : '';
+}
+
+const IMP_HINT = { replace: 'Replace swaps the whole database (a snapshot is kept).', merge: 'Merge adds games and sessions that are not here yet.' };
+
 async function viewManage() {
-  const m = await api('/api/manage');
-  const appOpts = (self) => `<option value="">—</option>` + m.apps.filter((a) => a.id !== self).map((a) => `<option value="${esc(a.id)}">${esc(a.name)}</option>`).join('');
-  const rbxOpts = (self) => `<option value="">—</option>` + m.roblox.filter((a) => a.id !== self).map((a) => `<option value="${esc(a.id)}">${esc(a.name)}</option>`).join('');
-  const apps = m.apps.map((a) => `<tr class="mg-row ${a.ignored ? 'ignored' : ''}">
-      <td><div class="gname">${img(a.icon, 'icon-img', '', mono(a.name))}<div style="min-width:0"><input class="field" data-alias="${esc(a.id)}" value="${esc(a.name)}" data-orig="${esc(a.name)}" placeholder="${esc(a.raw_name)}" title="Display name (alias)"></div></div></td>
-      <td><div>${esc(a.raw_name)}</div><div class="mg-path" title="${esc(a.exe_path || '')}">${esc(a.exe_path || a.id)}</div>${a.merged_from.length ? `<div class="faint" style="font-size:11px">merged: ${a.merged_from.map(esc).join(', ')}</div>` : ''}</td>
-      <td>${pill(a.launcher, a.runner)}</td>
-      <td class="r">${hrs(a.total_secs)}</td>
-      <td><label class="toggle"><input type="checkbox" data-ignore="${esc(a.id)}" ${a.ignored ? 'checked' : ''}><span class="sw"></span>Ignore</label></td>
-      <td><select class="field" data-merge="${esc(a.id)}" title="Merge into another game">${appOpts(a.id)}</select></td>
-      <td class="r" style="white-space:nowrap">${artButtons(a)}</td></tr>`).join('');
-  const rbx = m.roblox.map((a) => `<tr class="mg-row ${a.hidden ? 'ignored' : ''}">
-      <td><div class="gname">${img(a.icon, 'icon-img', '', mono(a.name))}<input class="field" data-alias="${esc(a.id)}" value="${esc(a.name)}" data-orig="${esc(a.name)}" title="Display name"></div></td>
-      <td>${a.place_ids.map((p) => `<span class="tag">${p}</span>`).join(' ')}</td>
-      <td style="white-space:nowrap">${ext(a.roblox_url, 'Roblox')} ${a.secondary_url ? ext(a.secondary_url, 'Archive') : ''}</td>
-      <td class="r">${hrs(a.total_secs)}</td>
-      <td><label class="toggle"><input type="checkbox" data-ignore="${esc(a.id)}" ${a.hidden ? 'checked' : ''}><span class="sw"></span>Hide</label></td>
-      <td><select class="field" data-merge="${esc(a.id)}" title="Merge into another experience">${rbxOpts(a.id)}</select></td></tr>`).join('');
-  return `<div class="page-head"><div><h1>Manage</h1><div class="sub">Rename, ignore and merge what pb-track discovered. Changes apply immediately.</div></div></div>
-    <div class="section" style="margin-top:0"><div class="section-head"><h2>Executables</h2><span class="hint">${m.apps.length} discovered · launcher UIs, Wine helpers and OpenDeck plugins are filtered automatically</span></div>
-      <div class="card" style="overflow:auto">${m.apps.length ? `<table class="tbl"><thead><tr><th>Name</th><th>Executable</th><th>Source</th><th class="r">Total</th><th>Ignore</th><th>Merge into</th><th class="r">Artwork</th></tr></thead><tbody>${apps}</tbody></table>` : '<div class="empty"><b>No executables yet</b>Wine/Proton and native games appear here once you play them.</div>'}</div></div>
-    <div class="section"><div class="section-head"><h2>Roblox experiences</h2><span class="hint">${m.roblox.length} experiences · several place ids can belong to one game</span></div>
-      <div class="card" style="overflow:auto">${m.roblox.length ? `<table class="tbl"><thead><tr><th>Name</th><th>Place ids</th><th>Links</th><th class="r">Total</th><th>Hide</th><th>Merge into</th></tr></thead><tbody>${rbx}</tbody></table>` : '<div class="empty"><b>No experiences yet</b>Run <code>pb-track import-baseline</code> or join a game in Sober.</div>'}</div></div>
-    <div class="section"><div class="section-head"><h2>Data</h2><span class="hint">${m.media[0]} icons · ${m.media[1]} banners cached</span></div>
-      <div class="card pad export-row"><a class="btn" href="/api/export.json">${icon('download')}Export JSON</a><a class="btn" href="/api/export.csv">${icon('download')}Export CSV</a><button class="btn" id="media-refresh">${icon('refresh')}Fetch missing artwork</button></div></div>`;
+  const m = await swr('/api/manage', 20000);
+  const rows = [...(m.apps || []).map((a) => ({ ...a, kind: 'app' })), ...(m.roblox || []).map((a) => ({ ...a, kind: 'roblox' }))];
+  const [rules, ops] = await Promise.all([
+    m.rules !== undefined ? m.rules : apiSoft('/api/rules').then((r) => r?.rules ?? null),
+    m.ops !== undefined ? m.ops : apiSoft('/api/ops').then((r) => r?.ops ?? null),
+  ]);
+  mgData = { ...m, rows, rules, ops };
+  for (const id of [...mgSel]) if (!rows.some((r) => r.id === id)) mgSel.delete(id);
+  const kind = prefs.get('mgKind', '');
+  const mode = prefs.get('impMode', 'merge');
+  return `<div class="page-head"><div><h1>Manage</h1><div class="sub">${RO() ? 'Read-only mirror: manage games on your desktop.' : 'Rename, ignore, hide, merge and tag what pb-track discovered. Bulk changes can be undone.'}</div></div>
+      <div class="export-row"><button type="button" class="btn" data-w id="media-refresh">${icon('refresh')}Fetch missing artwork</button></div></div>
+    <div class="card xcard-box mg-card">
+      <div class="mg-tools"><input class="field" type="search" id="mg-q" placeholder="Search name, executable, tag…" value="${esc(prefs.get('mgQ', ''))}" aria-label="Search games">
+        <select class="field" id="mg-kind" aria-label="Kind"><option value="">Everything</option><option value="app" ${kind === 'app' ? 'selected' : ''}>Executables</option><option value="roblox" ${kind === 'roblox' ? 'selected' : ''}>Roblox experiences</option></select>
+        <span class="hint">${plural(rows.length, 'entry', 'entries')}${mediaHint(m.media)}</span></div>
+      <div class="fchips" id="mg-chips" role="group" aria-label="Filters">${mgChips()}</div>
+      <div id="mg-body">${mgTable()}</div></div>
+    <div class="bulkbar" id="mg-bar"></div>
+    <div class="grid-2 even section">
+      <div class="card xcard-box"><div class="ch-head"><div><h3>Rules</h3><div class="ch-sub">Glob patterns that merge, ignore, hide or tag games automatically</div></div></div><div id="mg-rules">${rulesHTML()}</div></div>
+      <div class="card xcard-box"><div class="ch-head"><div><h3>Recent operations</h3><div class="ch-sub">Each bulk change takes a safety snapshot first</div></div></div><div id="mg-ops">${opsHTML()}</div></div>
+    </div>
+    <div class="grid-2 even section">
+      <div class="card xcard-box"><div class="ch-head"><div><h3>Database</h3><div class="ch-sub">Checks are read-only</div></div></div><div id="mg-db"><div class="perf-loading"><span class="spin"></span>Loading…</div></div></div>
+      <div class="card xcard-box"><div class="ch-head"><div><h3>Import and export</h3><div class="ch-sub">A state bundle moves everything to another machine (e.g. a Proxmox server)</div></div></div>
+        <div class="set-row"><span class="set-l"><b>State bundle</b><span class="faint">Database, config and baseline, optionally the artwork cache (.tar)</span></span>
+          <span class="set-in btns"><a class="btn sm" href="/api/bundle/export?media=1" download>${icon('download')}With artwork</a><a class="btn sm" href="/api/bundle/export?media=0" download>${icon('download')}Without</a></span></div>
+        <div class="set-row"><span class="set-l"><b>Sessions and games</b><span class="faint">CSV for spreadsheets, JSON for everything</span></span>
+          <span class="set-in btns"><a class="btn sm" href="/api/export.csv" download>${icon('download')}CSV</a><a class="btn sm" href="/api/export.json" download>${icon('download')}JSON</a></span></div>
+        <div data-w><div class="set-row"><span class="set-l"><b>Import a bundle</b><span class="faint">Checked first (dry run); nothing changes until you confirm</span></span>
+          <span class="set-in btns"><div class="seg sm" id="imp-mode" role="group" aria-label="Import mode"><button type="button" data-imp="merge" class="${mode === 'merge' ? 'on' : ''}" aria-pressed="${mode === 'merge'}">Merge</button><button type="button" data-imp="replace" class="${mode === 'replace' ? 'on' : ''}" aria-pressed="${mode === 'replace'}">Replace</button></div>
+          <button type="button" class="btn sm" id="imp-pick">${icon('upload')}Choose .tar…</button><input type="file" id="imp-file" accept=".tar,application/x-tar" hidden></span></div>
+          <div class="imp-opts"><label class="toggle"><input type="checkbox" id="imp-config" checked><span class="sw"></span>Settings</label><label class="toggle"><input type="checkbox" id="imp-media" checked><span class="sw"></span>Artwork</label>
+            <span class="faint" id="imp-hint">${IMP_HINT[mode]}</span></div>
+          <div id="imp-out">${impHTML()}</div></div>
+      </div>
+    </div>`;
 }
 
 afterRender.manage = () => {
-  const save = async (inp) => {
+  const page = $('#main .page');
+  const redraw = () => { $('#mg-body').innerHTML = mgTable(); $('#mg-chips').innerHTML = mgChips(); mgSync(); };
+  mgSync();
+  loadDbPanel();
+  const saveAlias = async (inp) => {
     const v = inp.value.trim();
-    if (v === inp.dataset.orig) return;
-    try { await post('/api/games/alias', { id: inp.dataset.alias, name: v || null }); inp.dataset.orig = v; gamesCache = null; toast(v ? `Renamed to “${v}”` : 'Alias removed'); } catch (e) { toast(e.message, true); }
+    if (v === inp.dataset.orig || RO()) return;
+    try { await post('/api/games/alias', { id: inp.dataset.alias, name: v || null }); inp.dataset.orig = v; gamesCache = null; toast(v ? `Renamed to “${v}”` : 'Alias removed'); } catch (e) { toast(e.message, true); inp.value = inp.dataset.orig; }
   };
-  $$('[data-alias]').forEach((inp) => {
-    inp.addEventListener('blur', () => save(inp));
-    inp.addEventListener('keydown', (e) => { if (e.key === 'Enter') inp.blur(); if (e.key === 'Escape') { inp.value = inp.dataset.orig; inp.blur(); } });
+  page.addEventListener('focusout', (e) => { if (e.target.matches('[data-alias]')) saveAlias(e.target); });
+  page.addEventListener('keydown', (e) => {
+    const t = e.target;
+    if (t.matches('[data-alias]')) { if (e.key === 'Enter') t.blur(); if (e.key === 'Escape') { t.value = t.dataset.orig; t.blur(); } }
+    if (t.matches('[data-mgsort]') && (e.key === 'Enter' || e.key === ' ')) { e.preventDefault(); t.click(); }
   });
-  $$('[data-ignore]').forEach((c) => c.addEventListener('change', async () => {
-    try { await post('/api/games/ignore', { id: c.dataset.ignore, ignore: c.checked }); c.closest('tr').classList.toggle('ignored', c.checked); gamesCache = null; toast(c.checked ? 'Hidden from stats' : 'Shown again'); } catch (e) { toast(e.message, true); c.checked = !c.checked; }
-  }));
-  $$('[data-merge]').forEach((s) => s.addEventListener('change', async () => {
-    if (!s.value) return;
-    const from = s.closest('tr').querySelector('[data-alias]').value;
-    const into = s.options[s.selectedIndex].text;
-    if (!confirm(`Merge “${from}” into “${into}”? Their playtime will be combined.`)) { s.value = ''; return; }
-    try { await post('/api/games/merge', { from: s.dataset.merge, into: s.value }); gamesCache = null; toast('Merged'); render(); } catch (e) { toast(e.message, true); s.value = ''; }
-  }));
-  $('#media-refresh')?.addEventListener('click', async () => {
-    try { await post('/api/media/refresh', {}); toast('Fetching artwork in the background…'); } catch (e) { toast(e.message, true); }
+  $('#mg-q').addEventListener('input', (e) => { prefs.set('mgQ', e.target.value); redraw(); });
+  $('#mg-kind').addEventListener('change', (e) => { prefs.set('mgKind', e.target.value); redraw(); });
+  page.addEventListener('click', async (e) => {
+    const t = e.target;
+    const f = t.closest('[data-mgf]');
+    if (f) { prefs.set('mgF', f.dataset.mgf); redraw(); return; }
+    const s = t.closest('[data-mgsort]');
+    if (s) {
+      const st = prefs.get('mgSort', { k: 'total_secs', d: -1 });
+      prefs.set('mgSort', st.k === s.dataset.mgsort ? { k: st.k, d: -st.d } : { k: s.dataset.mgsort, d: s.dataset.mgsort === 'name' || s.dataset.mgsort === 'launcher' ? 1 : -1 });
+      $('#mg-body').innerHTML = mgTable(); mgSync();
+      $(`[data-mgsort="${s.dataset.mgsort}"]`)?.focus();
+      return;
+    }
+    const cb = t.closest('[data-mgsel]');
+    if (cb) {
+      const vis = $$('[data-mgsel]');
+      if (e.shiftKey && mgLast) {
+        const a = vis.findIndex((x) => x.dataset.mgsel === mgLast), b = vis.indexOf(cb);
+        if (a >= 0 && b >= 0) vis.slice(Math.min(a, b), Math.max(a, b) + 1).forEach((x) => { if (cb.checked) mgSel.add(x.dataset.mgsel); else mgSel.delete(x.dataset.mgsel); });
+      }
+      if (cb.checked) mgSel.add(cb.dataset.mgsel); else mgSel.delete(cb.dataset.mgsel);
+      mgLast = cb.dataset.mgsel;
+      mgSync();
+      return;
+    }
+    if (t.closest('#mg-all')) { $$('[data-mgsel]').forEach((x) => { if (t.checked) mgSel.add(x.dataset.mgsel); else mgSel.delete(x.dataset.mgsel); }); mgSync(); return; }
+    if (t.closest('[data-bulk-clear]')) { mgSel.clear(); mgSync(); return; }
+    const bk = t.closest('[data-bulk]');
+    if (bk && !bk.disabled) { mgBulk(bk.dataset.bulk); return; }
+    const del = t.closest('[data-rule-del]');
+    if (del) {
+      if (!(await modal({ title: 'Delete this rule?', body: '<p class="faint">Games it already changed stay as they are.</p>', ok: 'Delete', danger: true }))) return;
+      try { await api(`/api/rules/${encodeURIComponent(del.dataset.ruleDel)}`, { method: 'DELETE' }); toast('Rule deleted'); afterMutation(); } catch (err) { toast(err.message, true); }
+      return;
+    }
+    if (t.closest('#rule-add')) {
+      const kind = $('#rule-kind').value, pattern = $('#rule-pat').value.trim(), target = $('#rule-target')?.value.trim() || null;
+      if (!pattern) { $('#rule-pat').focus(); toast('Type a pattern first', true); return; }
+      if ((kind === 'merge' || kind === 'tag') && !target) { $('#rule-target').focus(); toast(kind === 'merge' ? 'Pick the game to merge into' : 'Type the tag', true); return; }
+      try { await post('/api/rules', { kind, pattern, target }); toast('Rule added · preview to apply it now'); afterMutation(); } catch (err) { toast(err.message, true); }
+      return;
+    }
+    if (t.closest('#rules-apply')) { previewApply('/api/rules/apply', {}, { title: 'Apply rules now', verb: 'Apply rules', done: afterMutation }); return; }
+    const u = t.closest('[data-undo]');
+    if (u && !u.disabled) {
+      u.disabled = true;
+      try { await post(`/api/ops/${encodeURIComponent(u.dataset.undo)}/undo`, {}); toast('Undone'); afterMutation(); } catch (err) { toast(err.message, true); u.disabled = false; }
+      return;
+    }
+    if (t.closest('#media-refresh')) {
+      try { await post('/api/artwork/refresh', { ids: null, force: false }); } catch (err) {
+        if (err.status !== 404) { toast(err.message, true); return; }
+        try { await post('/api/media/refresh', {}); } catch (err2) { toast(err2.message, true); return; }
+      }
+      toast('Fetching missing artwork in the background…');
+      return;
+    }
+    const vb = t.closest('#db-verify');
+    if (vb) {
+      vb.disabled = true;
+      try { mgVerify = await post('/api/db/verify', {}); $('#db-verify-out').innerHTML = verifyHTML(); } catch (err) { toast(err.message, true); }
+      vb.disabled = false;
+      return;
+    }
+    const bb = t.closest('#db-backup');
+    if (bb) {
+      bb.disabled = true;
+      try { const r = await post('/api/db/backup', {}); toast(`Backup saved${r.name ? ` as ${r.name}` : ''}`); loadDbPanel(); } catch (err) { toast(err.message, true); bb.disabled = false; }
+      return;
+    }
+    const im = t.closest('[data-imp]');
+    if (im) {
+      prefs.set('impMode', im.dataset.imp);
+      $$('#imp-mode [data-imp]').forEach((x) => { x.classList.toggle('on', x === im); x.setAttribute('aria-pressed', String(x === im)); });
+      $('#imp-hint').textContent = IMP_HINT[im.dataset.imp];
+      if (impFile) runImport(true);
+      return;
+    }
+    if (t.closest('#imp-pick')) { $('#imp-file').value = ''; $('#imp-file').click(); return; }
+    if (t.closest('#imp-apply')) {
+      const replace = prefs.get('impMode', 'merge') === 'replace';
+      const ok = await modal({
+        title: replace ? 'Replace all data with this bundle?' : 'Merge this bundle?', ok: replace ? 'Replace' : 'Merge', danger: replace,
+        body: `${(impResult?.warnings || []).length ? `<div class="warnbox">${impResult.warnings.map((w) => `<div>${esc(w)}</div>`).join('')}</div>` : ''}<p>${replace ? 'The whole database here is replaced by the bundle.' : 'Games and sessions not already here are added.'} A pre-import snapshot is saved first, so this can be rolled back from the backups.</p>`,
+      });
+      if (ok) runImport(false);
+    }
+  });
+  page.addEventListener('change', async (e) => {
+    const t = e.target;
+    if (t.id === 'rule-kind') { prefs.set('ruleKind', t.value); $('#rule-tw').innerHTML = ruleTargetHTML(t.value); return; }
+    if (t.matches('[data-rule-en]')) {
+      try { await post(`/api/rules/${encodeURIComponent(t.dataset.ruleEn)}`, { enabled: t.checked }); toast(t.checked ? 'Rule on' : 'Rule off'); t.closest('tr').classList.toggle('ignored', !t.checked); } catch (err) { toast(err.message, true); t.checked = !t.checked; }
+      return;
+    }
+    if (t.id === 'imp-file') { impFile = t.files[0] || null; impResult = null; if (impFile) runImport(true); }
+    if (t.id === 'imp-config' || t.id === 'imp-media') { if (impFile) runImport(true); }
   });
 };
 
@@ -1332,11 +2087,11 @@ async function viewSettings() {
   const metrics = Object.keys(METRIC_LABELS).filter((k) => k in (s.metrics || {}))
     .map((k) => sw('metrics', k, s.metrics[k], METRIC_LABELS[k][0], METRIC_LABELS[k][1])).join('');
   const sources = Object.keys(SOURCE_LABELS).map((k) => sw('sources', k, so[k], SOURCE_LABELS[k][0], SOURCE_LABELS[k][1])).join('');
-  return `<div class="page-head"><div><h1>Settings</h1><p class="sub">Saved to <code>${esc(s.config_path)}</code> as you change them. The daemon reloads on its next poll.</p></div>
-      <span id="save-state" class="save-state">All changes saved</span></div>
+  return `<div class="page-head"><div><h1>Settings</h1><p class="sub">${RO() ? 'Read-only mirror: settings are managed on your desktop.' : `Saved to <code>${esc(s.config_path)}</code> as you change them. The daemon reloads on its next poll.`}</p></div>
+      ${RO() ? '' : '<span id="save-state" class="save-state">All changes saved</span>'}</div>
     <div class="settings">
     <section class="card pad set-sec" id="set-ui"><h2>Interface</h2>
-      ${sw('ui', 'experimental_ui', s.ui.experimental_ui, 'Experimental UI', 'The overhauled dashboard: Platforms in the sidebar, Top and Recent Games, session cards with dual-axis graphs. Off returns to the classic layout; every page works in both.')}
+      ${sw('ui', 'experimental_ui', s.ui.experimental_ui, 'Experimental UI', 'The overhauled dashboard: Platforms in the sidebar, top and recent games, session cards with dual-axis graphs. Off returns to the classic layout; every page works in both.')}
       ${sw('ui', 'poweruser', s.ui.poweruser, 'Poweruser mode', 'Wider limits for every threshold below, extra graph series (FPS min, frame-time max, power) and the advanced tuning section.')}
     </section>
     <section class="card pad set-sec" id="set-theme-sec"><h2>Theme</h2>
@@ -1349,15 +2104,20 @@ async function viewSettings() {
         <span class="set-in btns"><a class="btn" href="/api/export.json" download>${icon('download')}JSON</a></span></div>
       <div class="set-row"><span class="set-l"><b>Settings (config.toml)</b><span class="faint">The configuration file as it is now.</span></span>
         <span class="set-in btns"><a class="btn" href="/api/settings/export" download>${icon('download')}config.toml</a></span></div>
+      <div class="set-row"><span class="set-l"><b>State bundle (.tar)</b><span class="faint">Database, config (secrets stripped), baseline and optionally the artwork cache. Import it on another machine from Manage → Import and export, or with <code>pb-track bundle import</code>.</span></span>
+        <span class="set-in btns"><a class="btn" href="/api/bundle/export?media=1" download>${icon('download')}With artwork</a><a class="btn" href="/api/bundle/export?media=0" download>${icon('download')}Without</a></span></div>
     </section>
+    ${artworkSection(s)}
+    ${syncSection(s)}
+    ${homepageSection()}
     ${s.ui.poweruser ? `<section class="card pad set-sec pu-sec" id="set-power"><h2>${icon('bolt')} Poweruser tuning</h2>
       <p class="faint">Advanced knobs. Threshold limits elsewhere on this page are widened while Poweruser mode is on; log retention keeps its 24-hour floor.</p>
       ${numRow('ui', 'graph_points', s.ui.graph_points, 'Graph resolution', 'Most points drawn per performance graph. 0 draws every stored bucket (~5 s; 30 s after two hours).', 0, 20000, 'pts')}
-      ${numRow('ui', 'top_games', s.ui.top_games, 'Top / Recent Games rows', 'Rows in the Overview lists.', 3, 50, '')}
+      ${numRow('ui', 'top_games', s.ui.top_games, 'Top and recent games rows', 'Rows in the Overview lists.', 3, 50, '')}
       ${numRow('ui', 'sessions_page', s.ui.sessions_page, 'Sessions per page', 'Loaded at a time on the Sessions page.', 25, 1000, '')}
       ${sw('mangohud', 'roblox_fps_clamp', mh.roblox_fps_clamp, 'Clamp Roblox FPS to its frame cap', 'Sober logs contain unthrottled menu and loading bursts. On: averages are clamped to the detected cap. Off: every frame counts (applies to new sessions and re-ingested logs).')}
     </section>` : ''}
-    <section class="card pad set-sec" id="set-general"><h2>General &amp; branding</h2>
+    <section class="card pad set-sec" id="set-general"><h2>General and branding</h2>
       <label class="set-row"><span class="set-l"><b>Dashboard title</b><span class="faint">Shown in the sidebar and browser tab. Empty uses “pb-track”.</span></span>
         <span class="set-in"><input class="field" type="text" maxlength="60" data-set="general.title" value="${esc(s.general.title || '')}" placeholder="pb-track"></span></label>
       <div class="set-row"><span class="set-l"><b>Daemon</b><span class="faint" id="st-daemon">Checking…</span></span><span class="set-in" id="st-daemon-badge"></span></div>
@@ -1365,27 +2125,27 @@ async function viewSettings() {
       <div class="set-row"><span class="set-l"><b>Configuration</b><span class="faint">Download config.toml, or restore the defaults. Aliases, ignores, the timezone and theme are kept, and the old file is backed up.</span></span>
         <span class="set-in btns"><a class="btn" href="/api/settings/export">${icon('download')}Export</a><button class="btn danger" id="set-reset">Reset to defaults</button></span></div>
     </section>
-    <section class="card pad set-sec" id="set-polling"><h2>Polling &amp; filtering</h2>
+    <section class="card pad set-sec" id="set-polling"><h2>Polling and filtering</h2>
       <div class="set-row"><span class="set-l"><b>Poll interval</b><span class="faint">How often running games are checked and sampled. 1 s is a good balance.</span></span>
         <span class="set-in"><div class="seg" id="set-poll">${polls}</div></span></div>
       ${numRow('polling', 'hop_merge_secs', p.hop_merge_secs, 'Relaunch merge window', 'A game started again within this time continues the same session.', 0, 3600, 's')}
       ${numRow('polling', 'min_session_secs', p.min_session_secs, 'Minimum session length', 'Shorter sessions are dropped.', 0, 3600, 's')}
       ${numRow('polling', 'sample_secs', p.sample_secs, 'Timeline bucket', 'Seconds per point on the session chart.', 1, 60, 's')}
       ${numRow('polling', 'ingest_interval_secs', p.ingest_interval_secs, 'MangoHud ingestion interval', 'How often finished logs are read into the database.', 10, 3600, 's')}
-      ${sw('polling', 'filter_loading', p.filter_loading, 'Filter loading screens & stalls', 'Leave out samples below the FPS floor or above the frame-time ceiling.')}
+      ${sw('polling', 'filter_loading', p.filter_loading, 'Filter loading screens and stalls', 'Leave out samples below the FPS floor or above the frame-time ceiling.')}
       ${numRow('polling', 'min_fps', p.min_fps, 'FPS floor', 'Samples below this count as loading.', 0, 60, 'fps')}
       ${numRow('polling', 'max_frametime_ms', p.max_frametime_ms, 'Frame-time ceiling', 'Longer frames count as a stall.', 50, 5000, 'ms')}
       ${numRow('polling', 'trim_secs', p.trim_secs, 'Trim session edges', 'Ignore the first and last seconds of each log (menus, shader compile).', 0, 120, 's')}
     </section>
     <section class="card pad set-sec" id="set-sources"><h2>Tracking sources</h2><p class="faint">Turned-off sources are not tracked. Their past sessions remain.</p>${sources}</section>
-    <section class="card pad set-sec" id="set-servers"><h2>Servers &amp; matches</h2><p class="faint">Time on each multiplayer server is kept next to the game's own session, so it never counts twice.</p>
+    <section class="card pad set-sec" id="set-servers"><h2>Servers and matches</h2><p class="faint">Time on each multiplayer server is kept next to the game's own session, so it never counts twice.</p>
       ${sw('servers', 'track_servers', s.servers.track_servers, 'Track servers', 'Minecraft from logs/latest.log, Source games from console.log (-condebug), others from their connections.')}
       ${sw('servers', 'socket_detection', s.servers.socket_detection, 'Detect from network connections', 'For games without a log to read. Loopback, broadcast, DNS and HTTP(S) are ignored.')}
       ${numRow('servers', 'min_secs', s.servers.min_secs, 'Minimum connection time', 'A connection must stay up this long before it counts as a server.', 5, 600, 's')}
       ${sw('servers', 'resolve_names', s.servers.resolve_names, 'Look up server names', 'Reverse DNS, and Steam’s server query sent to the server you are on.')}
       ${s.servers.ignore.length ? `<div class="set-row"><span class="set-l"><b>Not tracked</b><span class="faint">${esc(s.servers.ignore.join(', '))} · turn back on from the game’s page</span></span></div>` : ''}
     </section>
-    <section class="card pad set-sec" id="set-metrics"><h2>Telemetry &amp; metric visibility</h2>
+    <section class="card pad set-sec" id="set-metrics"><h2>Telemetry and metric visibility</h2>
       ${sw('telemetry', 'enabled', s.telemetry.enabled, 'Collect telemetry', 'FPS, load, clocks, temperatures and memory while a game runs.')}
       <div class="set-grid">${metrics}</div></section>
     <section class="card pad set-sec" id="set-mango"><h2>MangoHud</h2>
@@ -1403,6 +2163,110 @@ async function viewSettings() {
       <div class="set-row"><span class="set-l"><b>Store playtime</b><span class="faint">Import playtime that Heroic and Lutris recorded before pb-track ran.</span></span>
         <span class="set-in btns"><button class="btn" id="set-stores">${icon('download')}Import now</button></span></div>
     </section></div>`;
+}
+
+function artworkSection(s) {
+  const a = s.artwork;
+  if (!a) return `<section class="card pad set-sec" id="set-art"><h2>Artwork</h2><p class="faint">Artwork settings need a newer pb-track server.</p></section>`;
+  return `<section class="card pad set-sec" id="set-art"><h2>Artwork</h2><p class="faint">Icons, covers and banners are cached locally and served by pb-track; the browser never contacts an image host.</p>
+    ${sw('artwork', 'remote', a.remote, 'Download artwork', 'Let the server fetch Roblox thumbnails, Steam store art and SteamGridDB images. Off: local files only (Steam library cache, Lutris, Heroic, Flatpak).')}
+    ${sw('artwork', 'steam_cdn', a.steam_cdn, 'Steam store art', 'Covers and banners for Steam games (needs downloads on).')}
+    ${sw('artwork', 'fetch_genres', a.fetch_genres, 'Fetch genres', 'Tags from the Roblox games API and the Steam store (needs downloads on).')}
+    ${numRow('artwork', 'retry_days', a.retry_days, 'Retry missing images after', 'A missing image is not looked up again sooner, unless you re-pull it.', 1, 365, 'days')}
+    <div class="set-row"><span class="set-l"><b>Cache</b><span class="faint" id="st-art">Checking…</span></span>
+      <span class="set-in btns"><button type="button" class="btn" id="art-missing">${icon('download')}Fetch missing now</button><button type="button" class="btn" id="art-all">${icon('refresh')}Re-pull all</button></span></div>
+  </section>`;
+}
+
+function syncSection(s) {
+  const y = s.sync;
+  if (!y) return '';
+  const mode = y.mode || 'off';
+  const modes = [['off', 'Off'], ['push', 'Push (desktop agent)'], ['receive', 'Receive (server)']];
+  return `<section class="card pad set-sec" id="set-sync"><h2>Sync</h2><p class="faint">Run pb-track on a server (e.g. a Proxmox LXC or Docker) and let this desktop push its data there. The server dashboard is a read-only mirror.</p>
+    <div class="set-row"><span class="set-l"><b>Mode</b><span class="faint">Push sends data from this machine; Receive accepts pushes from a desktop.</span></span>
+      <span class="set-in"><div class="seg" id="set-sync-mode" role="group" aria-label="Sync mode">${modes.map(([v, l]) => `<button type="button" data-sync="${v}" class="${v === mode ? 'on' : ''}" aria-pressed="${v === mode}">${l}</button>`).join('')}</div></span></div>
+    <label class="set-row"><span class="set-l"><b>Server URL</b><span class="faint">Where to push, e.g. http://pb-track.lan:7842 (push mode).</span></span>
+      <span class="set-in"><input class="field" type="url" data-set="sync.server_url" value="${esc(y.server_url || '')}" placeholder="http://pb-track.lan:7842" autocomplete="off"></span></label>
+    <div class="set-row"><span class="set-l"><b>Token</b><span class="faint">Shared secret, the same on both sides. Never shown again once saved. PB_TRACK_SYNC_TOKEN overrides it.</span></span>
+      <span class="set-in"><span class="badge ${y.token_set ? 'ok' : 'warn'}">${y.token_set ? 'set' : 'not set'}</span>
+        <input class="field" type="password" id="set-token" autocomplete="new-password" placeholder="${y.token_set ? 'type to replace' : 'not set'}" aria-label="Sync token">
+        <button type="button" class="btn" id="set-token-save">Save</button>${y.token_set ? '<button type="button" class="btn ghost" id="set-token-clear">Clear</button>' : ''}</span></div>
+    ${numRow('sync', 'interval_secs', y.interval_secs, 'Full push every', 'Database snapshot interval (push mode).', 60, 86400, 's')}
+    ${numRow('sync', 'live_secs', y.live_secs, 'Live status every', 'While a game runs; idle pushes once a minute.', 2, 300, 's')}
+    <div class="set-row"><span class="set-l"><b>Status</b><span class="faint" id="st-sync">Checking…</span></span><span class="set-in" id="st-sync-badge"></span></div>
+  </section>`;
+}
+
+function homepageSnippet() {
+  const o = location.origin;
+  return `- Gaming:
+    - pb-track:
+        href: ${o}/
+        description: Playtime tracker
+        icon: mdi-gamepad-variant
+        widget:
+          type: customapi
+          url: ${o}/api/homepage
+          refreshInterval: 30000
+          mappings:
+            - field: status
+              label: Status
+            - field: game
+              label: Playing
+            - field: today
+              label: Today
+            - field: week
+              label: This week`;
+}
+
+function homepageSection() {
+  const url = `${location.origin}/api/homepage`;
+  return `<section class="card pad set-sec" id="set-homepage"><h2>Homepage widget</h2><p class="faint">Show live status and today’s playtime on a Homepage dashboard with its customapi widget (gethomepage.dev).</p>
+    <div class="set-row"><span class="set-l"><b>Summary endpoint</b><span class="faint"><code>${esc(url)}</code> · read-only, no login</span></span>
+      <span class="set-in btns"><a class="btn" href="/api/homepage" target="_blank" rel="noopener">${icon('ext')}Open</a><button type="button" class="btn" data-copy="${esc(url)}">${icon('copy')}Copy URL</button></span></div>
+    <div class="set-row col"><span class="set-l"><b>services.yaml</b><span class="faint">Paste into Homepage's services.yaml. Fields also include playing_for, streak_days, sessions_today and top_today.</span></span>
+      <div class="snip"><pre id="hp-snip">${esc(homepageSnippet())}</pre><button type="button" class="btn sm" data-copy-el="hp-snip">${icon('copy')}Copy</button></div></div>
+  </section>`;
+}
+
+async function copyText(t) {
+  try { await navigator.clipboard.writeText(t); toast('Copied'); return; } catch { /* not a secure context */ }
+  const ta = document.createElement('textarea');
+  ta.value = t;
+  ta.style.position = 'fixed';
+  ta.style.opacity = '0';
+  document.body.appendChild(ta);
+  ta.select();
+  try { document.execCommand('copy'); toast('Copied'); } catch { toast('Copy failed: select the text instead', true); }
+  ta.remove();
+}
+document.addEventListener('click', (e) => {
+  const c = e.target.closest('[data-copy], [data-copy-el]');
+  if (!c) return;
+  copyText(c.dataset.copy ?? $(`#${c.dataset.copyEl}`)?.textContent ?? '');
+});
+
+async function loadArtSyncStatus() {
+  const [a, y] = await Promise.all([$('#st-art') ? apiSoft('/api/artwork/status') : null, $('#st-sync') ? apiSoft('/api/sync/status') : null]);
+  const el = $('#st-art');
+  if (el) {
+    el.textContent = !a ? 'Status unavailable.' : joinS(a.running ? 'Fetching now…' : null,
+      a.counts ? `${nf.format(a.counts.icon || 0)} icons · ${nf.format(a.counts.cover || 0)} covers · ${nf.format(a.counts.banner || 0)} banners` : null,
+      a.missing != null ? `${nf.format(a.missing)} missing` : null,
+      a.last ? `last run ${a.last.at_label}: ${a.last.downloaded} downloaded, ${a.last.local} local, ${a.last.failed} failed` : 'not run yet',
+      a.remote === false ? 'downloads off' : null);
+  }
+  const ys = $('#st-sync');
+  if (ys) {
+    const badge = $('#st-sync-badge');
+    if (!y) { ys.textContent = 'Status unavailable.'; return; }
+    const parts = y.mode === 'push' ? [y.last_push_label ? `last push ${y.last_push_label}${y.last_push_ok === false ? ' (failed)' : ''}` : 'not pushed yet', y.last_error ? `error: ${y.last_error}` : null]
+      : y.mode === 'receive' ? [y.agent_seen_label ? `desktop seen ${y.agent_seen_label}` : 'no desktop has pushed yet'] : ['Sync is off'];
+    ys.textContent = joinS(...parts, y.token_set ? null : (y.mode !== 'off' ? 'token not set' : null));
+    const ok = y.mode === 'off' ? null : y.mode === 'push' ? y.last_push_ok !== false && !y.last_error : !y.stale && !!y.agent_seen_label;
+    badge.innerHTML = ok == null ? '' : `<span class="badge ${ok ? 'ok' : 'warn'}">${ok ? 'OK' : (y.stale ? 'stale' : 'check')}</span>`;
+  }
 }
 
 async function loadSettingsStatus() {
@@ -1517,6 +2381,40 @@ afterRender.settings = () => {
     gamesCache = null;
     toast(r.games ? `Imported ${hrs(r.seconds)} across ${r.games} game${r.games === 1 ? '' : 's'}` : 'Nothing new to import');
   }));
+  loadArtSyncStatus();
+  $('#set-sync-mode')?.addEventListener('click', (e) => {
+    const b = e.target.closest('[data-sync]');
+    if (!b || b.disabled || b.classList.contains('on')) return;
+    $$('#set-sync-mode button').forEach((x) => { x.classList.toggle('on', x === b); x.setAttribute('aria-pressed', String(x === b)); });
+    save({ sync: { mode: b.dataset.sync } }).then(() => setTimeout(loadArtSyncStatus, 800));
+  });
+  const saveToken = async (v) => {
+    setSaveState('saving', 'Saving…');
+    try {
+      const r = await api('/api/settings', { method: 'PATCH', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ sync: { token: v } }) });
+      settingsCache = r.settings;
+      setSaveState('ok', v ? 'Token saved' : 'Token cleared');
+      render({ soft: true });
+    } catch (e) { setSaveState('err', e.message); toast(e.message, true); }
+  };
+  $('#set-token-save')?.addEventListener('click', () => { const v = $('#set-token').value; if (!v.trim()) { $('#set-token').focus(); return; } saveToken(v.trim()); });
+  $('#set-token')?.addEventListener('keydown', (e) => { if (e.key === 'Enter') $('#set-token-save').click(); });
+  $('#set-token-clear')?.addEventListener('click', async () => { if (await modal({ title: 'Clear the sync token?', body: '<p class="faint">Pushes stop working until a token is set on both sides again.</p>', ok: 'Clear', danger: true })) saveToken(''); });
+  $('#art-missing')?.addEventListener('click', (e) => busy(e.currentTarget, async () => {
+    const r = await post('/api/artwork/refresh', { ids: null, force: false });
+    toast(r.started === false ? 'A refresh is already running' : 'Fetching missing artwork in the background…');
+    setTimeout(loadArtSyncStatus, 3000);
+  }));
+  $('#art-all')?.addEventListener('click', async (e) => {
+    const b = e.currentTarget;
+    if (!(await modal({ title: 'Re-pull all artwork?', body: '<p class="faint">Every automatic icon, cover and banner is looked up again in the background. Custom images are kept.</p>', ok: 'Re-pull all' }))) return;
+    busy(b, async () => { const r = await post('/api/artwork/refresh', { ids: null, force: true }); toast(r.started === false ? 'A refresh is already running' : 'Re-pulling all artwork in the background…'); setTimeout(loadArtSyncStatus, 3000); });
+  });
+  // Read-only mirror: settings live on the desktop.
+  if (RO()) {
+    $$('#main .settings input, #main .settings select, #main .settings button:not([data-theme]):not([data-copy]):not([data-copy-el]), #set-reset').forEach((el) => { el.disabled = true; });
+    $('#main .settings')?.insertAdjacentHTML('afterbegin', '<div class="card pad ro-note">This server is a read-only mirror of your desktop. Change settings there; they arrive with the next push.</div>');
+  }
 };
 
 // ---------- Experimental UI: game graph, Overview, platform tabs ----------
@@ -1574,7 +2472,7 @@ function recentGamesInner() {
   return `<div class="xlist">${list.map((s) => `<a class="xrow rec" href="${gameHref(s.game_id)}">
       ${img(s.icon, 'icon-img', '', mono(s.game))}
       <span class="nm"><b>${esc(s.game)}</b><span class="sub faint">${s.open ? '<span class="live-badge"><span class="dot live"></span>LIVE</span> ' : ''}${esc(`${s.when_label} – ${s.open ? 'now' : s.end_clock}`)} · ${esc(dur(s.duration_secs))}${s.perf?.avg_fps != null && M('avg_fps') ? ` · ${fmtFps(s.perf.avg_fps)} FPS` : ''}</span></span>
-      ${pill(s.session_launcher || s.launcher)}${icon('chev-r')}</a>`).join('')}</div>`;
+      ${pill(byId.get(s.game_id)?.launcher || s.launcher)}${icon('chev-r')}</a>`).join('')}</div>`;
 }
 
 async function viewOverviewX() {
@@ -1593,7 +2491,7 @@ async function viewOverviewX() {
     ${kpi('clock', 'Total playtime', hrsSplit(s.total_secs), `${hrs(tracked)} tracked · ${hrs(base)} baseline`,
       `<div class="split"><i style="width:${(tracked / total) * 100}%;background:var(--accent)"></i><i style="width:${(base / total) * 100}%;background:var(--raised-2)"></i></div>`,
       `<b>${hrs(tracked)}</b> tracked · <b>${hrs(base)}</b> historical baseline (time from before tracking began)`)}
-    ${kpi('layers', 'Tracked live + logs', hrsSplit(tracked), `${hrs(s.live_secs)} live · ${hrs(s.backfill_secs)} from Sober logs`, '', 'Timestamped sessions: recorded live, or rebuilt from Sober logs. The baseline is not included.')}
+    ${kpi('layers', 'Tracked', hrsSplit(tracked), `${hrs(s.live_secs)} live${s.backfill_secs > 0 ? ` · ${hrs(s.backfill_secs)} from Sober logs` : ''}`, '', s.backfill_secs > 0 ? 'Timestamped sessions: recorded live, or rebuilt from Sober logs. The baseline is not included.' : 'Timestamped sessions recorded live. The baseline is not included.')}
     ${kpi('list', 'Sessions played', nf.format(s.sessions), `avg ${dur(s.avg_secs)} per session`)}
     ${kpi('trophy', 'Longest session', s.longest ? esc(dur(s.longest.secs)) : '—', s.longest ? `${esc(s.longest.game)}${lg ? ` · ${esc(LNAME[platformOf(lg)] || lg.launcher_label || '')}` : ''}` : 'no sessions yet', '', s.longest ? s.longest.date : '')}
     ${kpi('flame', 'Daily streak', `${s.streak_current}<small> day${s.streak_current === 1 ? '' : 's'}</small>`, `longest ${s.streak_longest} day${s.streak_longest === 1 ? '' : 's'}`)}
@@ -1606,9 +2504,9 @@ async function viewOverviewX() {
     ${heroHTML()}
     ${kpis}
     <div class="grid-2 even section">
-      <div class="card xcard-box"><div class="ch-head"><div><h3>Top Games</h3><div class="ch-sub">Live, logs and baseline combined</div></div>
+      <div class="card xcard-box"><div class="ch-head"><div><h3>Top games</h3><div class="ch-sub">Live, logs and baseline combined</div></div>
         <select class="field sm" id="top-src" aria-label="Source">${srcOptions(prefs.get('topSrc', ''), plats)}</select></div><div id="top-body">${topGamesInner()}</div></div>
-      <div class="card xcard-box"><div class="ch-head"><div><h3>Recent Games</h3><div class="ch-sub">Last session of each game</div></div>
+      <div class="card xcard-box"><div class="ch-head"><div><h3>Recent games</h3><div class="ch-sub">Latest session per game</div></div>
         <select class="field sm" id="rec-src" aria-label="Source">${srcOptions(prefs.get('recSrc', ''), plats)}</select></div><div id="rec-body">${recentGamesInner()}</div></div>
     </div>
     <div class="section"><div class="section-head"><h2>Habits</h2>
@@ -1616,10 +2514,10 @@ async function viewOverviewX() {
       <div class="grid-2">
         <div class="card chart-card"><div class="ch-head"><div><h3>Time of day</h3><div class="ch-sub">${peak != null ? `Peak hour ${pad2(peak)}:00–${pad2((peak + 1) % 24)}:00` : 'No tracked sessions yet'}</div></div>
           ${ins.archetype ? `<span class="archetype">${icon('moon')}${esc(ins.archetype)}</span>` : ''}</div>${hoursChart(ins.hours, peak)}</div>
-        <div class="card chart-card"><div class="ch-head"><div><h3>Day of week</h3><div class="ch-sub">Total hours per weekday</div></div></div>${dowChart(ins.dow)}</div>
+        <div class="card chart-card"><div class="ch-head"><div><h3>Day of week</h3></div></div>${dowChart(ins.dow)}</div>
       </div>
       <div class="card chart-card" style="margin-top:12px" id="stack-card">${stackCardInner(ins)}</div>
-      <div class="card chart-card" style="margin-top:12px"><div class="ch-head"><div><h3>Activity</h3><div class="ch-sub">Daily playtime over the past year</div></div></div>${heatmap(ins.heatmap)}</div>
+      <div class="card chart-card" style="margin-top:12px"><div class="ch-head"><div><h3>Activity</h3></div></div>${heatmap(ins.heatmap)}</div>
     </div>`;
 }
 
@@ -1635,7 +2533,7 @@ afterRender[''] = (arg) => {
 let platData = null;
 const KIND_LABEL = { server: 'Server', world: 'Singleplayer', realm: 'Realm' };
 const KIND_ICON = { server: 'globe', world: 'map', realm: 'cloud' };
-const CONTENT_LABEL = { mod: 'Mod', resourcepack: 'Resource Pack', shader: 'Shader' };
+const CONTENT_LABEL = { mod: 'Mod', resourcepack: 'Resource pack', shader: 'Shader' };
 const CONTENT_ICON = { mod: 'puzzle', resourcepack: 'image', shader: 'sun' };
 
 function platKpi(k, v, s, extra = '') {
@@ -1649,7 +2547,7 @@ function fpsKpi(p, note) {
 
 function launcherChips(p) {
   if (!p.launchers.length) return '<div class="s">no sessions yet</div>';
-  return `<div class="lchips">${p.launchers.map((l) => `<div class="lchip">${pill(l.launcher)}<span>${hrs(l.secs)} <span class="faint">(${(l.share * 100).toFixed(1)}%)</span></span></div>`).join('')}</div>`;
+  return `<div class="lchips">${p.launchers.map((l) => `<div class="lchip">${pill(l.launcher)}<span>${hrs(l.secs)} <span class="faint">(${pct0(l.share * 100)})</span></span></div>`).join('')}</div>`;
 }
 
 function placeRows() {
@@ -1725,13 +2623,13 @@ async function viewPlatform(id) {
       <div class="kpis xkpis">
         ${platKpi(`${icon('clock')}Total Minecraft playtime`, hrsSplit(p.total_secs), `${nf.format(p.sessions)} session${p.sessions === 1 ? '' : 's'}${p.sessions ? ` · ${dur(p.avg_secs)} avg session` : ''}`)}
         <div class="kpi wide2"><div class="k">${icon('layers')}Launchers combined</div>${launcherChips(p)}${p.instances?.length ? `<div class="s">${p.instances.length} instance${p.instances.length === 1 ? '' : 's'}: ${esc(p.instances.map((x) => x.name).slice(0, 4).join(', '))}${p.instances.length > 4 ? '…' : ''}</div>` : ''}</div>
-        ${platKpi(`${icon('globe')}Servers &amp; worlds visited`, nf.format(p.places.length), placeSub)}
+        ${platKpi(`${icon('globe')}Servers and worlds visited`, nf.format(p.places.length), placeSub)}
         ${M('avg_fps') ? fpsKpi(p, esc(p.edition)) : ''}
       </div>
-      <div class="section"><div class="card xcard-box"><div class="ch-head"><div><h3>Servers, Singleplayer Worlds &amp; Realms</h3><div class="ch-sub">Server descriptions are the server’s own MOTD${p.places.some((x) => x.kind === 'server' && !x.motd) ? ' (looked up while you play, when “Look up server names” is on)' : ''}</div></div>
+      <div class="section"><div class="card xcard-box"><div class="ch-head"><div><h3>Servers, worlds and realms</h3><div class="ch-sub">Server descriptions are the server’s own MOTD${p.places.some((x) => x.kind === 'server' && !x.motd) ? ' (looked up while you play, when “Look up server names” is on)' : ''}</div></div>
         <select class="field sm" id="place-type">${types.map(([v, l]) => `<option value="${v}" ${v === prefs.get('placeType', '') ? 'selected' : ''}>${l}</option>`).join('')}</select></div>
         <div id="place-body">${placeRows()}</div></div></div>
-      ${p.content.length ? `<div class="section"><div class="card xcard-box"><div class="ch-head"><div><h3>Top Mods &amp; Resource Packs</h3><div class="ch-sub">Read from the instance folder while Minecraft runs · ${nf.format(p.content_sessions)} session${p.content_sessions === 1 ? '' : 's'} recorded</div></div>
+      ${p.content.length ? `<div class="section"><div class="card xcard-box"><div class="ch-head"><div><h3>Mods and resource packs</h3><div class="ch-sub">Read from the instance folder while Minecraft runs · ${nf.format(p.content_sessions)} session${p.content_sessions === 1 ? '' : 's'} recorded</div></div>
         <select class="field sm" id="content-type">${ctypes.map(([v, l]) => `<option value="${v}" ${v === prefs.get('contentType', '') ? 'selected' : ''}>${l}</option>`).join('')}</select></div>
         <div id="content-body">${contentRows()}</div></div></div>` : ''}
       ${recent}`;
@@ -1780,9 +2678,188 @@ document.addEventListener('keydown', (e) => {
   const c = e.target.classList && e.target.classList.contains('xcard') ? e.target : null;
   if (!c || (e.key !== 'Enter' && e.key !== ' ')) return;
   e.preventDefault();
+  const cb = document.body.classList.contains('sselect') && c.querySelector('[data-ssel]');
+  if (cb) { cb.checked = !cb.checked; sessTick(cb, e.shiftKey); return; }
   const b = c.querySelector('[data-perf]');
   if (b) togglePerf(c, b.dataset.perf, b);
 });
+
+// ---------- statistics (#/stats) ----------
+const STAT_RANGES = [['7', '7d'], ['30', '30d'], ['90', '90d'], ['365', '1y'], ['', 'All']];
+let statsData = null;
+const statsQuery = () => `/api/stats?launcher=${encodeURIComponent(prefs.get('statsLauncher', ''))}&days=${encodeURIComponent(prefs.get('statsDays', '30'))}`;
+const shareOf = (x) => (x == null ? 0 : x > 1 ? x : x * 100);
+
+/** Rows sorted by one key; missing values always go last. */
+function sortedBy(rows, k, d) {
+  return [...rows].sort((a, b) => {
+    const x = a[k], y = b[k];
+    if (x == null && y == null) return 0;
+    if (x == null) return 1;
+    if (y == null) return -1;
+    return (typeof x === 'string' ? x.localeCompare(y) : x - y) * d;
+  });
+}
+
+/** Sortable table: columns {k, label, fmt, bar, max, m (metric toggle), cell, left}. Sort state lives in prefs[pk]. */
+function sortTable(rows, cols, pk, def) {
+  const st = prefs.get(pk, def);
+  const vis = cols.filter((c) => !c.m || M(c.m));
+  const list = sortedBy(rows, st.k, st.d);
+  const maxes = {};
+  vis.forEach((c) => { if (c.bar) maxes[c.k] = c.max || Math.max(0, ...rows.map((r) => r[c.k] ?? 0)); });
+  const th = (c) => `<th class="sortable ${c.left ? '' : 'r'}" data-tsort="${c.k}" data-pk="${pk}" tabindex="0" aria-sort="${st.k === c.k ? (st.d < 0 ? 'descending' : 'ascending') : 'none'}">${c.label}${st.k === c.k ? `<span class="arr">${st.d < 0 ? '↓' : '↑'}</span>` : ''}</th>`;
+  const td = (c, r) => {
+    if (c.cell) return c.cell(r);
+    const v = r[c.k];
+    const f = c.fmt ? c.fmt(v) : esc(v ?? '—');
+    if (!c.bar || v == null) return `<td class="r">${f}</td>`;
+    return `<td class="r"><div class="cb ${c.bar === true ? '' : c.bar}"><i style="width:${maxes[c.k] ? Math.min(100, (v / maxes[c.k]) * 100) : 0}%"></i><span>${f}</span></div></td>`;
+  };
+  return `<div class="tbl-wrap"><table class="tbl xtbl stbl"><thead><tr>${vis.map(th).join('')}</tr></thead><tbody>${list.map((r) => `<tr>${vis.map((c) => td(c, r)).join('')}</tr>`).join('')}</tbody></table></div>`;
+}
+
+const gameCell = (r, sub = '') => `<td><a class="gname" href="${gameHref(r.id)}">${img(r.icon || mono(r.name), 'icon-img', '', mono(r.name))}<span style="min-width:0"><b>${esc(r.name)}</b>${sub ? `<span class="gsub">${sub}</span>` : ''}</span></a></td>`;
+const tC = (v) => fmtC(v) ?? '—';
+const PERF_COLS = [
+  { k: 'name', label: 'Game', left: true, cell: (r) => gameCell(r, joinS(r.launcher ? esc(LNAME[r.launcher] || r.launcher_label || r.launcher) : null, r.sessions_with_fps != null ? `${plural(r.sessions_with_fps, 'session')} with FPS` : null)) },
+  { k: 'hours', label: 'Hours', fmt: (v) => (v == null ? '—' : hrs(v * 3600)) },
+  { k: 'avg_fps', label: 'Avg FPS', m: 'avg_fps', fmt: fmtFps, bar: 'fps' },
+  { k: 'median_fps', label: 'Median', m: 'median_fps', fmt: fmtFps, bar: 'fps' },
+  { k: 'p1_low', label: '1% low', m: 'p1_low', fmt: fmtFps, bar: 'fps' },
+  { k: 'p01_low', label: '0.1% low', m: 'p01_low', fmt: fmtFps, bar: 'fps' },
+  { k: 'frametime_p99_ms', label: 'Frame time p99', m: 'frametime', fmt: fmtMs, bar: 'ft' },
+  { k: 'avg_cpu_pct', label: 'CPU', m: 'cpu_pct', fmt: fmtPct, bar: 'cpu', max: 100 },
+  { k: 'avg_gpu_pct', label: 'GPU', m: 'gpu_pct', fmt: fmtPct, bar: 'gpu', max: 100 },
+  { k: 'avg_cpu_temp', label: 'CPU °C avg', m: 'cpu_temp', fmt: tC, bar: 'temp', max: 100 },
+  { k: 'peak_cpu_temp', label: 'CPU °C peak', m: 'cpu_temp', fmt: tC, bar: 'temp', max: 100 },
+  { k: 'avg_gpu_temp', label: 'GPU °C avg', m: 'gpu_temp', fmt: tC, bar: 'temp', max: 100 },
+  { k: 'peak_gpu_temp', label: 'GPU °C peak', m: 'gpu_temp', fmt: tC, bar: 'temp', max: 100 },
+];
+const CAD_COLS = [
+  { k: 'name', label: 'Game', left: true, cell: (r) => gameCell(r) },
+  { k: 'sessions', label: 'Sessions', fmt: (v) => nf.format(v || 0), bar: true },
+  { k: 'active_days', label: 'Active days', fmt: (v) => (v == null ? '—' : nf.format(v)), bar: true },
+  { k: 'median_gap_days', label: 'Median gap', fmt: (v) => (v == null ? '—' : `${fmt1(v)} d`) },
+  { k: 'last_label', label: 'Last played', left: true, cell: (r) => `<td class="muted">${esc(r.last_label || '—')}</td>` },
+];
+const STAT_TABLES = {
+  statsPerf: () => sortTable(statsData.perf || [], PERF_COLS, 'statsPerf', { k: 'hours', d: -1 }),
+  statsCad: () => sortTable(statsData.cadence || [], CAD_COLS, 'statsCad', { k: 'sessions', d: -1 }),
+};
+
+function tagBars(s) {
+  const list = s.tags || [];
+  if (!list.length && !s.untagged_secs) return '<div class="empty"><b>No tags yet</b>Genres come from Steam and Roblox (Settings → Artwork); add your own on a game page or in Manage.</div>';
+  const max = Math.max(1, ...list.map((t) => t.secs || 0), s.untagged_secs || 0);
+  const total = s.total_secs || 1;
+  // The row shows share and games; the session count is in the tooltip so nothing gets cut off.
+  const row = (label, secs, sub, more = '', cls = '') => `<div class="hb ${cls}" data-tip="<b>${tipEsc(label)}</b><br>${esc(joinS(dur(secs), sub, more))}"><span class="l">${esc(label)}</span><span class="t"><i style="width:${(secs / max) * 100}%"></i></span><span class="v">${hrs(secs)}</span><span class="x">${esc(sub)}</span></div>`;
+  return `<div class="hbars">${list.map((t) => row(t.tag, t.secs || 0, joinS(pct0(shareOf(t.share)), plural(t.games, 'game')), t.sessions != null ? plural(t.sessions, 'session') : '')).join('')}
+    ${s.untagged_secs ? `<div class="hb-sep"></div>${row('Untagged', s.untagged_secs, pct0((s.untagged_secs / total) * 100), '', 'un')}` : ''}</div>
+    <div class="faint hb-note">Games with several tags count toward each one.</div>`;
+}
+
+/** Avg FPS (x) against 1% low (y), one dot per game; the diagonal is “1% low = average”. */
+function fpsScatter(list) {
+  const pts = list.filter((p) => p.avg_fps != null && p.p1_low != null);
+  if (!pts.length || !M('avg_fps') || !M('p1_low')) return `<div class="empty"><b>No FPS data in this range</b>${M('avg_fps') ? 'Games with MangoHud or Sober FPS show up here.' : 'FPS metrics are hidden in Settings.'}</div>`;
+  const W = 440, H = 250, L = 36, R = 12, T = 14, B = 32;
+  // Four even steps of a round size, so the tick labels are whole, readable numbers (0, 40, 80…).
+  const top = Math.max(...pts.map((p) => p.avg_fps)) * 1.05;
+  const step = niceMax(top / 4);
+  const mx = step * Math.max(1, Math.ceil(top / step));
+  const X = (v) => L + (v / mx) * (W - L - R), Y = (v) => H - B - (v / mx) * (H - T - B);
+  const ticks = Array.from({ length: Math.round(mx / step) + 1 }, (_, i) => i * step);
+  const grid = ticks.map((v) => `<line class="gl" x1="${L}" x2="${W - R}" y1="${Y(v)}" y2="${Y(v)}"/><text x="${L - 6}" y="${Y(v) + 3}" text-anchor="end">${Math.round(v)}</text><text x="${X(v)}" y="${H - B + 14}" text-anchor="middle">${Math.round(v)}</text>`).join('');
+  const maxH = Math.max(1, ...pts.map((p) => p.hours || 0));
+  const dots = sortedBy(pts, 'hours', -1).map((p) => `<circle cx="${X(p.avg_fps).toFixed(1)}" cy="${Y(Math.min(p.p1_low, mx)).toFixed(1)}" r="${(4 + Math.sqrt((p.hours || 0) / maxH) * 7).toFixed(1)}" style="fill:${lc(p.launcher)}" data-tip="<b>${tipEsc(p.name)}</b><br>${fmtFps(p.avg_fps)} avg · ${fmtFps(p.p1_low)} 1% low${p.hours != null ? ` · ${esc(hrs(p.hours * 3600))}` : ''}"/>`).join('');
+  return `<svg class="scat" viewBox="0 0 ${W} ${H}" role="img" aria-label="Average FPS against 1% low FPS per game">${grid}
+    <line class="diag" x1="${X(0)}" y1="${Y(0)}" x2="${X(mx)}" y2="${Y(mx)}"/>
+    <text class="at" x="${W - R}" y="${H - 4}" text-anchor="end">avg FPS →</text><text class="at" x="${L}" y="${T - 2}" text-anchor="start">↑ 1% low</text>${dots}</svg>`;
+}
+
+/** Plain vertical bars with a tooltip per bar. */
+function vbars(items, val, tipFn, labelFn) {
+  if (!items.length || !items.some((x) => val(x) > 0)) return '<div class="empty"><b>Nothing in this range</b></div>';
+  const max = Math.max(1, ...items.map(val));
+  const peak = items.reduce((bi, x, i) => (val(x) > val(items[bi]) ? i : bi), 0);
+  return `<div class="bars">${items.map((x, i) => `<div class="b ${val(x) === 0 ? 'zero' : i === peak ? 'peak' : ''}" data-tip="${tipFn(x)}"><i style="height:${Math.max(1.5, (val(x) / max) * 100)}%"></i></div>`).join('')}</div>
+    <div class="axis">${items.map((x, i) => `<span>${labelFn(x, i)}</span>`).join('')}</div>`;
+}
+
+/** Weekday × hour of day, seconds per cell, in the stats timezone. */
+function whHeat(rows) {
+  if (!Array.isArray(rows) || rows.length !== 7) return '<div class="empty"><b>No data</b></div>';
+  const vals = rows.flat().filter((v) => v > 0).sort((a, b) => a - b);
+  if (!vals.length) return '<div class="empty"><b>Nothing in this range</b></div>';
+  const q = (p) => vals[Math.min(vals.length - 1, Math.floor(p * vals.length))];
+  const t1 = q(0.25), t2 = q(0.5), t3 = q(0.8);
+  const level = (s) => (s <= 0 ? 0 : s <= t1 ? 1 : s <= t2 ? 2 : s <= t3 ? 3 : 4);
+  const head = `<span></span>${Array.from({ length: 24 }, (_, h) => `<span class="hh">${h % 3 === 0 ? pad2(h) : ''}</span>`).join('')}`;
+  const body = rows.map((r, d) => `<span class="l">${DOW[d]}</span>${r.map((v, h) => `<i data-l="${level(v)}" data-tip="<b>${DOW[d]} ${pad2(h)}:00–${pad2((h + 1) % 24)}:00</b><br>${v > 0 ? esc(dur(v)) : 'No play'}"></i>`).join('')}`).join('');
+  return `<div class="wh">${head}${body}</div>
+    <div class="heat-legend">Less <i style="background:var(--heat-0)"></i><i style="background:var(--heat-1)"></i><i style="background:var(--heat-2)"></i><i style="background:var(--heat-3)"></i><i style="background:var(--heat-4)"></i> More</div>`;
+}
+
+async function viewStats() {
+  const days = prefs.get('statsDays', '30'), lf = prefs.get('statsLauncher', '');
+  const seg = `<div class="seg" id="st-range" role="group" aria-label="Range">${STAT_RANGES.map(([v, l]) => `<button type="button" data-days="${v}" class="${v === days ? 'on' : ''}" aria-pressed="${v === days}">${l}</button>`).join('')}</div>`;
+  const srcs = XUI() ? ['', 'minecraft', ...LORDER.filter((l) => l !== 'modrinth' && l !== 'prism')] : ['', ...LORDER];
+  const sel = `<select class="field" id="st-src" aria-label="Source">${srcs.map((l) => `<option value="${l}" ${l === lf ? 'selected' : ''}>${l ? LNAME[l] : 'All sources'}</option>`).join('')}</select>`;
+  let s;
+  try { s = await swr(statsQuery(), 30000); } catch (e) {
+    return `<div class="page-head"><div><h1>Statistics</h1></div><div class="st-ctl">${seg}${sel}</div></div>
+      <div class="card empty"><b>Statistics are not available</b>${e.status === 404 ? 'This needs a newer pb-track server.' : esc(e.message)}</div>`;
+  }
+  statsData = s;
+  const st = s.streaks || {};
+  const kpi = (ic, k, v, sub) => `<div class="kpi"><div class="k">${icon(ic)}${k}</div><div class="v">${v}</div><div class="s">${sub}</div></div>`;
+  const weekly = s.weekly || [], monthly = s.monthly || [], hist = s.length_hist || [];
+  const sumW = weekly.reduce((a, w) => a + (w.secs || 0), 0);
+  return `<div class="page-head"><div><h1>Statistics</h1><div class="sub">${esc(s.range_label || '')} · times in ${esc(s.tz || 'local time')}</div></div><div class="st-ctl">${seg}${sel}</div></div>
+    <div class="kpis xkpis" style="${balCols(4, 190)}">
+      ${kpi('clock', 'Playtime', hrsSplit(s.total_secs), esc(s.range_label || ''))}
+      ${kpi('list', 'Sessions', nf.format(s.sessions || 0), s.sessions ? `avg ${dur((s.total_secs || 0) / s.sessions)}` : 'none in this range')}
+      ${kpi('flame', 'Current streak', `${st.current ?? 0}<small> day${st.current === 1 ? '' : 's'}</small>`, 'up to today')}
+      ${kpi('trophy', 'Longest streak', `${st.longest ?? 0}<small> day${st.longest === 1 ? '' : 's'}</small>`, 'all time')}
+    </div>
+    <div class="grid-2 section">
+      <div class="card chart-card"><div class="ch-head"><div><h3>Genres and tags</h3></div></div>${tagBars(s)}</div>
+      <div class="card chart-card"><div class="ch-head"><div><h3 data-tip="Closer to the dashed line means steadier frame pacing. Bigger dots, more hours.">Avg FPS vs 1% low</h3></div></div>${fpsScatter(s.perf || [])}</div>
+    </div>
+    <div class="section"><div class="card xcard-box"><div class="ch-head"><div><h3>Performance by game</h3><div class="ch-sub">Sessions with telemetry only</div></div></div>
+      <div id="st-statsPerf">${(s.perf || []).length ? STAT_TABLES.statsPerf() : '<div class="empty"><b>No telemetry in this range</b>FPS, load and temperatures appear once games are played with telemetry on.</div>'}</div></div></div>
+    <div class="section"><div class="card chart-card"><div class="ch-head"><div><h3>Weekly playtime</h3><div class="ch-sub">Last 26 weeks (Monday start) · ${esc(hrs(sumW))}</div></div></div>
+      ${vbars(weekly, (w) => w.secs || 0, (w) => `<b>Week of ${tipEsc(w.label)}</b><br>${esc(dur(w.secs))}`, (w, i) => ((weekly.length - 1 - i) % 4 === 0 ? esc(w.label) : ''))}</div></div>
+    <div class="grid-2 even section">
+      <div class="card chart-card"><div class="ch-head"><div><h3>Monthly playtime</h3><div class="ch-sub">Last 12 months</div></div></div>
+        ${vbars(monthly, (m) => m.secs || 0, (m) => `<b>${tipEsc(m.label)}</b><br>${esc(dur(m.secs))}`, (m) => esc(String(m.label || '').split(' ')[0]))}</div>
+      <div class="card chart-card"><div class="ch-head"><div><h3>Session length</h3><div class="ch-sub">${esc(s.range_label || '')}</div></div></div>
+        ${vbars(hist, (h) => h.count || 0, (h) => `<b>${tipEsc(h.label)}</b><br>${plural(h.count || 0, 'session')}`, (h) => esc(h.label))}</div>
+    </div>
+    <div class="section"><div class="card chart-card"><div class="ch-head"><div><h3>When you play</h3><div class="ch-sub">Weekday × hour, ${esc(s.tz || 'local time')}</div></div></div>${whHeat(s.heatmap)}</div></div>
+    <div class="section"><div class="card xcard-box"><div class="ch-head"><div><h3>Cadence</h3><div class="ch-sub">How often you come back to each game</div></div></div>
+      <div id="st-statsCad">${(s.cadence || []).length ? STAT_TABLES.statsCad() : '<div class="empty"><b>No sessions in this range</b></div>'}</div></div></div>`;
+}
+
+afterRender.stats = () => {
+  const page = $('#main .page');
+  page.addEventListener('click', (e) => {
+    const r = e.target.closest('[data-days]');
+    if (r) { if (!r.classList.contains('on')) { prefs.set('statsDays', r.dataset.days); render({ soft: true }); } return; }
+    const th = e.target.closest('[data-tsort]');
+    if (th && statsData) {
+      const pk = th.dataset.pk, k = th.dataset.tsort;
+      const st = prefs.get(pk, {});
+      prefs.set(pk, st.k === k ? { k, d: -st.d } : { k, d: k === 'name' || k === 'last_label' ? 1 : -1 });
+      $(`#st-${pk}`).innerHTML = STAT_TABLES[pk]();
+      $(`#st-${pk} [data-tsort="${k}"]`)?.focus();
+    }
+  });
+  page.addEventListener('keydown', (e) => { if (e.target.matches('[data-tsort]') && (e.key === 'Enter' || e.key === ' ')) { e.preventDefault(); e.target.click(); } });
+  $('#st-src')?.addEventListener('change', (e) => { prefs.set('statsLauncher', e.target.value); render({ soft: true }); });
+};
 
 // ---------- command palette ----------
 const pal = $('#palette'), palQ = $('#palette-q'), palList = $('#palette-list');
@@ -1804,7 +2881,7 @@ async function buildPalette() {
   const games = await allGames().catch(() => []);
   const views = [
     { t: 'Overview', i: 'home', go: '#/' }, { t: 'Library', i: 'grid', go: '#/library' },
-    { t: 'Sessions', i: 'clock', go: '#/sessions' }, { t: 'Manage', i: 'sliders', go: '#/manage' }, { t: 'Settings', i: 'gear', go: '#/settings' },
+    { t: 'Sessions', i: 'clock', go: '#/sessions' }, { t: 'Statistics', i: 'chart', go: '#/stats' }, { t: 'Manage', i: 'sliders', go: '#/manage' }, { t: 'Settings', i: 'gear', go: '#/settings' },
     ...(XUI() ? (platforms || []).filter((p) => p.has_data || PLAT_ALWAYS.includes(p.id)).map((p) => ({ t: `${p.label} platform`, i: PICON[p.id] || 'p-box', x: p.total_secs ? hrs(p.total_secs) : '', go: `#/platform/${p.id}` })) : []),
   ].map((v) => ({ ...v, grp: 'Views', s: score(v.t, q) }));
   const gs = games.filter((g) => g.kind !== 'rollup').map((g) => ({ t: g.name, img: g.icon, x: hrs(g.total_secs), go: gameHref(g.id), grp: 'Games', s: score(g.name, q) }));
@@ -1812,6 +2889,7 @@ async function buildPalette() {
   const acts = [
     { t: 'Export sessions as CSV', i: 'download', url: '/api/export.csv', same: true },
     { t: 'Export everything as JSON', i: 'download', url: '/api/export.json', same: true },
+    { t: 'Export state bundle (with artwork)', i: 'download', url: '/api/bundle/export?media=1', same: true },
   ].map((a) => ({ ...a, grp: 'Actions', s: score(a.t, q) }));
   let all = [...views, ...gs, ...links, ...acts].filter((x) => x.s > 0);
   if (q) all.sort((a, b) => b.s - a.s);

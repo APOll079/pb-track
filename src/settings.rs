@@ -16,7 +16,10 @@ enum Ty {
     Float(f64, f64),
     Choice(&'static [u64]),
     Str(usize),
+    Enum(&'static [&'static str]),
 }
+
+pub const SYNC_MODES: &[&str] = &["off", "push", "receive"];
 
 /// (api section, api key, toml table ("" = top level), toml key, type)
 const FIELDS: &[(&str, &str, &str, &str, Ty)] = &[
@@ -54,6 +57,16 @@ const FIELDS: &[(&str, &str, &str, &str, Ty)] = &[
     ("ui", "graph_points", "ui", "graph_points", Ty::Int(0, 20_000)),
     ("ui", "top_games", "ui", "top_games", Ty::Int(3, 50)),
     ("ui", "sessions_page", "ui", "sessions_page", Ty::Int(25, 1000)),
+    ("artwork", "remote", "artwork", "remote", Ty::Bool),
+    ("artwork", "steam_cdn", "artwork", "steam_cdn", Ty::Bool),
+    ("artwork", "fetch_genres", "artwork", "fetch_genres", Ty::Bool),
+    ("artwork", "retry_days", "artwork", "retry_days", Ty::Int(1, 365)),
+    ("sync", "mode", "sync", "mode", Ty::Enum(SYNC_MODES)),
+    ("sync", "server_url", "sync", "server_url", Ty::Str(300)),
+    // Write-only: set (or cleared with "") here, never returned by view().
+    ("sync", "token", "sync", "token", Ty::Str(256)),
+    ("sync", "interval_secs", "sync", "interval_secs", Ty::Int(60, 86_400)),
+    ("sync", "live_secs", "sync", "live_secs", Ty::Int(2, 300)),
 ];
 
 /// Wider limits that apply while Poweruser mode is on. Only thresholds are
@@ -150,10 +163,32 @@ pub fn view(cfg: &Config) -> Value {
             "resolve_names": cfg.servers.resolve_names,
             "ignore": cfg.servers.ignore,
         },
-        "choices": { "poll_interval_ms": POLL_CHOICES },
+        "artwork": {
+            "remote": cfg.artwork.remote,
+            "steam_cdn": cfg.artwork.steam_cdn,
+            "fetch_genres": cfg.artwork.fetch_genres,
+            "retry_days": cfg.artwork.retry_days,
+        },
+        "sync": {
+            "mode": cfg.sync.mode,
+            "server_url": cfg.sync.server_url,
+            "token_set": !cfg.sync.token.is_empty(),
+            "interval_secs": cfg.sync.interval_secs,
+            "live_secs": cfg.sync.live_secs,
+            "env_overrides": env_overrides(),
+        },
+        "choices": { "poll_interval_ms": POLL_CHOICES, "sync_mode": SYNC_MODES },
         "config_path": config_path().display().to_string(),
         "config_mtime": config_mtime(),
     })
+}
+
+/// Settings currently forced by environment variables (names only, never values).
+fn env_overrides() -> Vec<&'static str> {
+    ["PB_TRACK_BIND", "PB_TRACK_PORT", "PB_TRACK_SYNC_MODE", "PB_TRACK_SYNC_TOKEN", "PB_TRACK_SYNC_URL"]
+        .into_iter()
+        .filter(|k| std::env::var(k).is_ok_and(|v| !v.trim().is_empty()))
+        .collect()
 }
 
 pub fn config_mtime() -> Option<i64> {
@@ -187,6 +222,13 @@ fn coerce(v: &Value, ty: Ty, name: &str) -> Result<toml_edit::Value> {
                 bail!("{name} must be one of {list:?}");
             }
             (n as i64).into()
+        }
+        Ty::Enum(list) => {
+            let s = v.as_str().with_context(|| format!("{name} must be one of {list:?}"))?.trim();
+            if !list.contains(&s) {
+                bail!("{name} must be one of {list:?}");
+            }
+            s.into()
         }
         Ty::Str(max) => {
             let s = v.as_str().with_context(|| format!("{name} must be text"))?.trim();
@@ -227,6 +269,12 @@ pub fn apply(patch: &Value) -> Result<Vec<String>> {
             };
             let ty = field_ty(section, k, poweruser).unwrap();
             let val = coerce(v, ty, &name)?;
+            if section == "sync" && k == "server_url" {
+                let s = val.as_str().unwrap_or("");
+                if !s.is_empty() && !(s.starts_with("http://") || s.starts_with("https://")) {
+                    bail!("sync.server_url must start with http:// or https:// (or be empty)");
+                }
+            }
             if section == "mangohud" && k == "folder" {
                 let s = val.as_str().unwrap_or("");
                 if !s.is_empty() && s.split(':').any(|p| !(p.starts_with('/') || p.starts_with("~/"))) {
@@ -304,7 +352,7 @@ pub fn reset() -> Result<std::path::PathBuf> {
             doc.as_table_mut().insert(k, toml_edit::Item::Value(v.clone()));
         }
     }
-    for t in ["aliases", "web", "sober", "theme", "backup"] {
+    for t in ["aliases", "web", "sober", "theme", "backup", "sync"] {
         if let Some(tab) = olddoc.get(t).and_then(|i| i.as_table()) {
             doc.as_table_mut().insert(t, toml_edit::Item::Table(tab.clone()));
         }
@@ -405,9 +453,28 @@ mod tests {
         // Retention keeps its 24 h floor either way.
         assert!(matches!(field_ty("mangohud", "retention_hours", true), Some(Ty::Int(24, _))));
         assert!(field_ty("nope", "x", true).is_none());
+        assert!(coerce(&json!("push"), Ty::Enum(SYNC_MODES), "m").is_ok());
+        assert!(coerce(&json!("pull"), Ty::Enum(SYNC_MODES), "m").is_err());
         let l = limits(true);
         assert_eq!(l["polling.max_frametime_ms"], json!([1.0, 60000.0]));
         assert_eq!(limits(false)["ui.graph_points"], json!([0, 20000]));
     }
 
+    #[test]
+    fn sync_token_is_write_only() {
+        let (_g, _root) = crate::util::test_env();
+        let changed = apply(&json!({ "sync": { "token": "s3cr3t-value", "mode": "push", "server_url": "http://192.0.2.10:7842" } })).unwrap();
+        assert!(changed.contains(&"sync.token".to_string()));
+        let cfg = Config::load_or_create().unwrap();
+        assert_eq!(cfg.sync.token, "s3cr3t-value");
+        let v = view(&cfg);
+        assert_eq!(v["sync"]["token_set"], json!(true));
+        assert!(!v.to_string().contains("s3cr3t-value"));
+        assert!(apply(&json!({ "sync": { "server_url": "file:///etc/passwd" } })).is_err());
+        assert!(apply(&json!({ "artwork": { "retry_days": 0 } })).is_err());
+        apply(&json!({ "sync": { "token": "" }, "artwork": { "remote": false } })).unwrap();
+        let cfg = Config::load_or_create().unwrap();
+        assert!(cfg.sync.token.is_empty() && !cfg.artwork.remote);
+        assert_eq!(view(&cfg)["sync"]["token_set"], json!(false));
+    }
 }

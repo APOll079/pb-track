@@ -9,7 +9,9 @@ A lightweight playtime tracker for Linux, written in Rust. It runs as a systemd 
 - **Minecraft** from any launcher: a Java process running a Minecraft client (vanilla, Fabric, Quilt, Forge/NeoForge) is tracked as one game, tagged with Modrinth or Prism Launcher when it was started by them. Helper JVMs (Crash Assistant, Prism's Java check) and dedicated servers are ignored. Only the program name is stored: Minecraft launchers pass your access token on the command line, so arguments are never stored, logged or printed.
 - **Servers and matches:** time on each multiplayer server is tracked alongside the game's session, with its own FPS. See [Servers](#servers).
 - **Store playtime import:** playtime that Heroic (`timestamp.json`) and Lutris (`pga.db`) recorded before pb-track ran is added as a baseline, never counted twice.
-- Everything is local: no accounts, no CDN, and the dashboard only answers on loopback.
+- **Artwork, local first:** icons, covers and banners come from your own Steam library cache, Lutris, Heroic and Flatpak icons before anything is downloaded. Remote sources (Roblox thumbnails, Steam store art, SteamGridDB) can be switched off. The browser only ever loads images from pb-track itself.
+- **Statistics, tags and clean-up:** a Statistics page (genres and tags, cross-game FPS and temperatures, weekly and monthly playtime, cadence), and bulk actions in Manage with previews, undo and safety snapshots.
+- Everything is local: no accounts, no CDN, and the dashboard only answers on loopback unless you run it as a [server](#server-proxmox--docker--desktop-agent).
 
 ## Install
 
@@ -34,11 +36,15 @@ Use `./uninstall.sh [--purge]` to remove it.
 |---|---|
 | `pb-track daemon` | The tracker and dashboard server (systemd runs this). |
 | `pb-track web [--no-open]` | Opens the dashboard. If no daemon is serving it, starts a standalone server. |
-| `pb-track status [-w]` / `stats` / `games` | Terminal views. `games --alias EXE NAME` and `--ignore EXE` rename or ignore a game. |
+| `pb-track status [-w]` / `stats [-d DAYS] [-n N] [-a]` / `games` | Terminal views. `games --alias GAME NAME`, `--unalias GAME`, `--ignore GAME` and `--unignore GAME` rename or ignore a game. |
 | `pb-track import-baseline [path]` | Imports earlier playtime from JSON. Safe to re-run. |
 | `pb-track export-baseline [path] [--force]` | Writes the baseline stored in the database back to JSON. |
 | `pb-track backfill` | Rebuilds Roblox sessions from old Sober logs. Time already recorded is skipped. |
 | `pb-track fetch-media [--force]` / `backup` / `doctor` | Artwork cache, a database snapshot now, and detection diagnostics. |
+| `pb-track bundle export [-o FILE] [--no-media] [--include-secrets]` | Everything in one `.tar`: database, config (secrets blanked unless asked), baseline, artwork. |
+| `pb-track bundle import FILE [--dry-run] [--merge] [--no-config] [--no-media] [--force]` | Replaces (or with `--merge`, adds to) this machine's data. See [Moving your data](#moving-your-data). |
+| `pb-track server` | Dashboard and sync receiver only, no process scanning (sets `[sync] mode = "receive"` unless `PB_TRACK_SYNC_MODE` is set). For a home server or container. |
+| `pb-track health` | Exits 0 (silently) when `GET /api/homepage` on `127.0.0.1:<port>` returns 200, 1 otherwise. For container health checks. |
 
 ## Baseline file
 
@@ -64,19 +70,22 @@ Hours you played before installing pb-track (your historical baseline) belong in
 
 **Settings** in the sidebar edits `config.toml` directly. Each change is saved immediately (comments are kept), and the indicator turns to "daemon reloaded" once the daemon has picked it up. The page covers:
 
-- **Interface:** *Experimental UI* (on by default) switches between the overhauled dashboard and the classic layout; every route (`#/`, `#/library`, `#/sessions`, `#/manage`, `#/settings`, `#/game/<id>`, `#/platform/<id>`) works in both. *Poweruser mode* widens the limits of every threshold on the page (for example a 0 s minimum session, a 1 s timeline bucket or a 2000 FPS floor), adds FPS-min, frame-time-max and power series to the graphs, and shows **Poweruser tuning**: graph resolution (points per graph, 0 = every stored bucket), Top/Recent Games rows, sessions per page, and Roblox FPS-cap clamping.
+- **Interface:** *Experimental UI* (on by default) switches between the overhauled dashboard and the classic layout; every route (`#/`, `#/library`, `#/sessions`, `#/stats`, `#/manage`, `#/settings`, `#/game/<id>`, `#/platform/<id>`) works in both. *Poweruser mode* widens the limits of every threshold on the page (for example a 0 s minimum session, a 1 s timeline bucket or a 2000 FPS floor), adds FPS-min, frame-time-max and power series to the graphs, and shows **Poweruser tuning**: graph resolution (points per graph, 0 = every stored bucket), Top/Recent games rows, sessions per page, and Roblox FPS-cap clamping.
 - **Theme:** Pywal or Default Dark (moved here from the sidebar).
-- **Export:** sessions as CSV, everything as JSON, and `config.toml` (moved here from the page headers).
-- **General:** dashboard title, daemon and systemd status, config export, and reset to defaults (aliases, ignores, timezone and theme are kept; the old file is backed up).
-- **Polling & filtering:** poll interval (250 ms to 5 s, default 1 s), the 90 s relaunch merge window, minimum session length, MangoHud ingestion interval, and the loading/stall filter. By default the filter drops samples below 10 FPS or above 250 ms frame time, and trims the first and last 10 s of each log.
-- **Tracking sources** on/off.
-- **Metric visibility** for every number on the dashboard.
-- **MangoHud:** log folder, `log_interval`, invisible overlay (`alpha=0`), a button that writes those settings into `MangoHud.conf` (backing it up first), auto-cleanup, retention, and cover-art fetching.
+- **Export:** sessions as CSV, everything as JSON, `config.toml`, and a state bundle (`.tar`, see [Moving your data](#moving-your-data)).
+- **General and branding:** dashboard title, daemon and systemd status, config export, and reset to defaults (aliases, ignores, timezone and theme are kept; the old file is backed up).
+- **Polling and filtering:** poll interval (250 ms to 5 s, default 1 s), the 90 s relaunch merge window, minimum session length, MangoHud ingestion interval, and the loading/stall filter. By default the filter drops samples below 10 FPS or above 250 ms frame time, and trims the first and last 10 s of each log.
+- **Tracking sources** on/off, and **Servers and matches** (see [Servers](#servers)).
+- **Telemetry and metric visibility** for every number on the dashboard.
+- **MangoHud:** log folder, `log_interval`, invisible overlay (`alpha=0`), a button that writes those settings into `MangoHud.conf` (backing it up first), auto-cleanup and retention.
+- **Artwork:** remote sources, Steam store art, genre fetching, retry interval and a SteamGridDB key (see [Artwork](#artwork)).
+- **Sync:** mode, server URL, token and intervals (see [Server](#server-proxmox--docker--desktop-agent)). Values overridden by `PB_TRACK_*` variables are marked.
+- **Homepage widget:** the `/api/homepage` URL and a ready-made gethomepage.dev snippet.
 
 ## Experimental UI
 
-- **Sidebar:** search (Ctrl+K), the five pages, and a **Platforms** list: Minecraft, Roblox, Steam and Epic always, plus any other launcher with sessions. Switching is instant; pages come from a short-lived cache and refresh in the background without closing open graphs or resetting inputs.
-- **Overview:** live card, six summary cards (baseline hours are named *baseline*), **Top Games** and **Recent Games** with launcher badges, Europe/Stockholm times ("Today, 13:42") and a source filter, then habits.
+- **Sidebar:** search (Ctrl+K), the six pages (Overview, Library, Sessions, Statistics, Manage, Settings), and a **Platforms** list: Minecraft, Roblox, Steam and Epic always, plus any other launcher with sessions. Switching is instant; pages come from a short-lived cache and refresh in the background without closing open graphs or resetting inputs.
+- **Overview:** live card, six summary cards (baseline hours are named *baseline*), **Top games** and **Recent games** with launcher badges, Europe/Stockholm times ("Today, 13:42") and a source filter, then habits.
 - **Minecraft** (`#/platform/minecraft`): every Minecraft launcher (Modrinth, Prism, native…) combined, with each launcher's share; servers, singleplayer worlds and Realms with the server's own MOTD as the description (the address alone when no MOTD is known); and top mods, resource packs and shaders when they could be read from the instance folder.
 - **Roblox:** total time and a per-experience table. No lobby player lists.
 - **Graphs:** full width, FPS on the left axis and percentages on the right (temperatures share it when they stay under 100), clock times on the x axis, legend pills per series, and a **Raw | Unfiltered** switch. *Raw* is the stored 5 s buckets; *Unfiltered* re-reads the MangoHud log still on disk with no loading/stall filter (disabled, with the reason, when the log is gone). Short sessions are drawn as steps across the full width.
@@ -111,7 +120,7 @@ While a game runs, pb-track looks for the server you are on and records it as a 
 - **Names:** addresses are named by reverse DNS, and Steam games also by a Source query (A2S_INFO) to the server you are on. Minecraft servers get one server-list ping per session (3 s timeout) for their MOTD. Set `resolve_names = false` to turn all of this off.
 - **Worlds and Realms:** `Preparing level "<name>"` in `latest.log` records a singleplayer world; Realms connections are recorded as one *Minecraft Realm* entry (the log does not name the realm).
 - **Mods and packs:** every 5 minutes while Minecraft runs, the instance folder (the game's working directory) is read for `mods/*.jar`, enabled resource packs in `options.txt`, and the Iris/OptiFine shader pack. Only names are stored, per session.
-- **Opt out** per game with the *Track servers* toggle on its page, or turn tracking off entirely in Settings → Servers & matches. Roblox keeps its own per-experience tracking.
+- **Opt out** per game with the *Track servers* toggle on its page, or turn tracking off entirely in Settings → Servers and matches. Roblox keeps its own per-experience tracking.
 
 ```toml
 [ui]
@@ -150,6 +159,40 @@ FPS is never estimated. Without a source it is stored as `NULL` and shown as `�
 - **Polling:** running games are checked every `poll_interval_ms` (default 1000).
 - **Telemetry storage:** samples are taken every 2 s and stored as 5 s buckets, or 30 s buckets after the first two hours of a session. A game's average FPS is weighted by how long FPS was measured.
 
+## Artwork
+
+`[artwork]` in config.toml (also in Settings) controls where images come from. For each game and slot (icon, cover, banner) the order is: your own upload or URL, then local files (Steam `appcache/librarycache` in both the old flat and the new per-game layout, Lutris `coverart`/`banners`/`icons`, Heroic's library and image cache, Flatpak icons), then remote sources (Roblox thumbnails, Steam store art with `steam_cdn`, SteamGridDB with `steamgriddb_api_key`) when `remote = true`. Set `[artwork] remote = false` and nothing is ever downloaded; uploads still work. Every attempt is recorded, and a missing image isn't retried remotely for `retry_days` (default 7) unless you force it.
+
+In Manage or on a game's page you can upload an image, give a URL (downloaded by pb-track: http/https only, up to 15 MB, no private or loopback addresses), reset to automatic, or re-pull art for many games at once. Genres come from Roblox and the Steam store (`fetch_genres`), and Minecraft is tagged *Sandbox*. You can add your own tags too.
+
+## Managing data
+
+Manage has filters for zero-time, very short (under 5 min), launcher/helper-looking and art-less entries, and bulk actions: ignore (stop tracking), hide (keep tracking, leave out of views), merge, tag and re-pull art. The Sessions view can delete, move (to another game of the same kind) or merge sessions; merging keeps the telemetry and the server sessions under the first one.
+
+Every action shows a preview first. Applied actions are logged and can be undone from the operations list, and destructive ones (merges, session changes) also write a full database snapshot to `backups/ops/` (the 10 newest are kept). Rules apply ignore, hide, merge or tag automatically by a glob over the game's key, executable or name, to the library now (with a preview) and to new games as they appear. Manage → Database shows the database size, backups, and a read-only integrity check.
+
+## Moving your data
+
+`pb-track bundle export` writes one `.tar`; `pb-track bundle import FILE` on the other machine brings it in. Import checks the bundle first (`--dry-run` shows what would change), refuses bundles from a newer pb-track, takes a `pre-import-*` snapshot and a copy of config.toml, then either replaces the database or, with `--merge`, adds games and sessions that aren't there yet (same game and start time = same session). The receiving machine keeps its own `[web]` and `[sync]` settings. Stop the daemon before a replace import (`systemctl --user stop pb-track`), or it keeps writing to the old database; `--force` skips that check and also allows a replace that has fewer sessions than the current database. The dashboard has the same under Manage → Import and export (`/api/bundle/export`, `/api/bundle/import`).
+
+## Server (Proxmox / Docker) & desktop agent
+
+pb-track can run on a home server (Proxmox LXC, VM or Docker) with the desktop as an agent: the desktop keeps tracking, and every `interval_secs` pushes its data (and its live status every few seconds while you play) to the server, which shows the same dashboard on your LAN, read-only.
+
+```toml
+# desktop: ~/.config/pb-track/config.toml          # server (or env PB_TRACK_SYNC_*)
+[sync]                                              # [sync]
+mode = "push"                                       # mode = "receive"
+server_url = "http://pb-track.lan:7842"             # token = "<same secret>"
+token = "<shared secret>"                           # [web] bind = "0.0.0.0"
+```
+
+Use **one desktop agent per server**: each push replaces the server's database with the agent's, so a second agent would overwrite the first. The first push goes out about 20 s after the daemon starts; pushes never block tracking, back off (15 s up to 30 min) when the server is away, and only send artwork when it changed. On a non-loopback bind the dashboard accepts IP addresses, `localhost`, single-label names and `.lan`/`.local`/`.home.arpa`/`.internal`/`.localdomain`/`.home` names, plus globs in `[web] allowed_hosts`. `PB_TRACK_BIND`, `PB_TRACK_PORT`, `PB_TRACK_SYNC_MODE`, `PB_TRACK_SYNC_TOKEN` and `PB_TRACK_SYNC_URL` override the config, which suits containers.
+
+- Server install (LXC, Docker, volumes): [deploy/proxmox/README.md](deploy/proxmox/README.md)
+- Desktop agent and migrating an existing desktop: [deploy/desktop-agent.md](deploy/desktop-agent.md)
+- Homepage (gethomepage.dev) widget: [deploy/homepage/services.yaml](deploy/homepage/services.yaml), backed by `GET /api/homepage`
+
 ## Theme
 
 The dashboard follows Pywal / Pywalfox. It reads `$XDG_CACHE_HOME/wal/colors.json` (or the path in `[theme] wal_colors_path`), watches it, and restyles open tabs when the file changes. Use Settings → Theme (or the sidebar toggle in the classic layout) to switch between Pywal and the built-in Default Dark palette. A missing or invalid file falls back to Default Dark.
@@ -160,17 +203,20 @@ The dashboard follows Pywal / Pywalfox. It reads `$XDG_CACHE_HOME/wal/colors.jso
 |---|---|
 | Config | `~/.config/pb-track/config.toml`. Documented, and reloaded automatically. |
 | Baseline | `~/.config/pb-track/baseline.json` |
-| Database | `~/.local/share/pb-track/pb-track.db`, migrated with `PRAGMA user_version` (schema 6 adds `session_meta`, `mc_content` and `server_info`; migrations only add tables). A copy is taken before each migration. |
-| Backups | `~/.local/share/pb-track/backups/`: weekly `VACUUM INTO` snapshots, the 8 newest kept. |
+| Database | `~/.local/share/pb-track/pb-track.db`, migrated with `PRAGMA user_version` (schema 7 adds `artwork`, `game_tags`, `game_hidden`, `rules` and `ops_log`; migrations only add tables). A copy is taken before each migration. |
+| Backups | `~/.local/share/pb-track/backups/`: weekly `VACUUM INTO` snapshots (the 8 newest kept), `pre-import-*` copies, and `ops/` snapshots before destructive Manage actions. |
+| Sync state | `~/.local/share/pb-track/sync-state.json` (last push / agent seen; no secrets) |
 | Artwork | `~/.cache/pb-track/media/` |
-| Live state | `$XDG_RUNTIME_DIR/pb-track/` |
+| Live state | `$XDG_RUNTIME_DIR/pb-track/` (falls back to `~/.cache/pb-track/` when `XDG_RUNTIME_DIR` is unset) |
+| Temp files | `~/.cache/pb-track/tmp/` (bundle uploads and exports; cleaned on start and hourly) |
 
 ## API
 
-The API serves JSON on loopback. Requests that change data must send the `X-PB-Track: 1` header.
+The API serves JSON on loopback (or the LAN in server mode). Requests that change data must send the `X-PB-Track: 1` header; in receive mode they are refused with `403 {"read_only": true}` (except `/api/db/verify` and `/api/db/backup`).
 
-- **Read:** `GET /api/live`, `/api/theme`, `/api/summary`, `/api/games`, `/api/games/:id`, `/api/games/:id/perf` (lifetime stats, groups by driver/runtime, and the baseline-vs-recent `delta`), `/api/sessions`, `/api/sessions/:id/telemetry` (`?mode=unfiltered` for every MangoHud row), `/api/platforms`, `/api/platform/:id`, `/api/insights`, `/api/settings`, `/api/settings/status`, `/api/settings/export`, `/api/export.json`, `/api/export.csv`, `/media/:file`. Game detail includes `servers`, and sessions, session telemetry and the JSON export include their server sessions.
-- **Write:** `POST /api/live/fps`, `/api/games/alias`, `/api/games/ignore`, `/api/games/merge`, `/api/games/servers` (`{"id": …, "track": false}`), `/api/games/:id/media`, `/api/sessions/:id/split`, `DELETE /api/sessions/:id`
+- **Read:** `GET /api/live`, `/api/theme`, `/api/summary`, `/api/games`, `/api/games/:id`, `/api/games/:id/perf` (lifetime stats, groups by driver/runtime, and the baseline-vs-recent `delta`), `/api/sessions`, `/api/sessions/:id/telemetry` (`?mode=unfiltered` for every MangoHud row), `/api/platforms`, `/api/platform/:id`, `/api/manage`, `/api/insights`, `/api/settings`, `/api/settings/status`, `/api/settings/export`, `/api/export.json`, `/api/export.csv`, `/media/:file`. Game detail includes `servers`, and sessions, session telemetry and the JSON export include their server sessions.
+- **Write:** `POST /api/live/fps`, `/api/games/alias`, `/api/games/ignore`, `/api/games/merge`, `/api/games/servers` (`{"id": …, "track": false}`), `/api/games/:id/media`, `/api/media/refresh`, `/api/sessions/:id/split`, `DELETE /api/sessions/:id`
+- **v8:** `GET /api/stats?launcher=&days=`, `/api/tags`, `/api/homepage`, `/api/artwork/:id`, `/api/artwork/status`, `/api/ops`, `/api/rules`, `/api/db/status`, `/api/bundle/export?media=1`, `/api/sync/status`; `POST /api/artwork/refresh`, `/api/artwork/url`, `/api/artwork/reset`, `/api/games/tags`, `/api/bulk`, `/api/sessions/bulk` (both with `"preview": true`), `/api/ops/:id/undo`, `/api/rules`, `/api/rules/:id`, `/api/rules/apply`, `DELETE /api/rules/:id`, `/api/db/verify`, `/api/db/backup`, `/api/bundle/import?dry_run=&mode=replace|merge&config=&media=&force=`, and the token-authenticated `/api/sync/push` and `/api/sync/live`.
 - **Settings:** `PATCH` (or `POST`) `/api/settings` with a partial object, for example `{"polling": {"poll_interval_ms": 500}, "metrics": {"vram": false}}`. It is all-or-nothing: if any value is invalid, nothing is saved and the error says why. Also `POST /api/settings/reset`, `/api/settings/mangohud/apply`, `/api/settings/mangohud/ingest` and `/api/settings/stores/import`.
 
 ## License

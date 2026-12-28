@@ -37,7 +37,11 @@ pub struct Entry {
     pub hidden: bool,
     pub icon: String,
     pub banner: String,
+    pub cover: String,
     pub has_art: bool,
+    pub has_cover: bool,
+    pub has_banner: bool,
+    pub tags: Vec<String>,
     pub first_seen: i64,
 }
 
@@ -169,6 +173,8 @@ impl Model {
         let live = LiveState::read().is_some_and(|s| s.is_live(now));
 
         let merges: HashMap<String, String> = db.app_merges()?.into_iter().collect();
+        let hidden_apps = db.hidden_apps()?;
+        let mut tags = db.all_tags()?;
         let mut entries = Vec::new();
         let mut merged_from: HashMap<String, Vec<String>> = HashMap::new();
         for (f, t) in &merges {
@@ -182,7 +188,11 @@ impl Model {
             entries.push(Entry {
                 icon: media::url_for(&g.key, &name, Kind::Icon),
                 banner: media::url_for(&g.key, &name, Kind::Banner),
+                cover: media::url_for(&g.key, &name, Kind::Cover),
                 has_art: media::has_real(&g.key, Kind::Icon),
+                has_cover: media::has_real(&g.key, Kind::Cover),
+                has_banner: media::has_real(&g.key, Kind::Banner),
+                tags: tags.remove(&g.key).unwrap_or_default(),
                 id: g.key.clone(),
                 name,
                 kind: "app",
@@ -196,7 +206,7 @@ impl Model {
                 merged_from: merged_from.remove(&g.key).unwrap_or_default(),
                 source: g.source.clone(),
                 ignored: cfg.is_user_ignored(&g.key, &g.raw_name),
-                hidden: false,
+                hidden: hidden_apps.contains(&g.key),
                 first_seen: g.first_seen,
             });
         }
@@ -213,7 +223,11 @@ impl Model {
             entries.push(Entry {
                 icon: media::url_for(&id, &name, Kind::Icon),
                 banner: media::url_for(&id, &name, Kind::Banner),
+                cover: media::url_for(&id, &name, Kind::Cover),
                 has_art: media::has_real(&id, Kind::Icon),
+                has_cover: media::has_real(&id, Kind::Cover),
+                has_banner: media::has_real(&id, Kind::Banner),
+                tags: tags.remove(&id).unwrap_or_default(),
                 id,
                 name,
                 kind: "roblox",
@@ -355,6 +369,7 @@ impl Model {
             "id": e.id, "name": e.name, "kind": e.kind,
             "launcher": e.launcher, "launcher_label": launcher_label(&e.launcher), "runner": e.runner,
             "icon": e.icon, "banner": e.banner, "has_art": e.has_art,
+            "cover": e.cover, "has_cover": e.has_cover, "tags": e.tags,
             "roblox_url": e.roblox_url, "secondary_url": e.secondary_url, "place_ids": e.place_ids,
             "raw_name": e.raw_name, "exe_path": e.exe_path, "merged_from": e.merged_from,
             "source": e.source,
@@ -413,6 +428,9 @@ impl Model {
                     "launcher": "roblox", "launcher_label": "Roblox",
                     "icon": media::url_for("roblox", "Roblox", Kind::Icon),
                     "banner": top.map(|(e, _)| e.banner.clone()).unwrap_or_default(),
+                    "cover": media::url_for("roblox", "Roblox", Kind::Cover),
+                    "has_cover": media::has_real("roblox", Kind::Cover),
+                    "tags": [], "hidden": false,
                     "roblox_url": "https://www.roblox.com/discover",
                     "total_secs": total, "tracked_secs": agg.tracked, "baseline_secs": agg.baseline,
                     "sessions": agg.sessions,
@@ -446,6 +464,7 @@ impl Model {
             "id": s.id, "game_id": s.game,
             "game": e.map(|e| e.name.clone()).unwrap_or_default(),
             "icon": e.map(|e| e.icon.clone()).unwrap_or_default(),
+            "cover": e.map(|e| e.cover.clone()).unwrap_or_default(),
             "launcher": e.map(|e| e.launcher.clone()).unwrap_or_default(),
             "launcher_label": e.map(|e| launcher_label(&e.launcher)).unwrap_or("Wine"),
             "roblox_url": e.and_then(|e| e.roblox_url.clone()),
@@ -703,7 +722,7 @@ impl Model {
             })),
             "streak_current": cur, "streak_longest": best,
             "most_played": most.map(|(e, v)| json!({
-                "id": e.id, "name": e.name, "icon": e.icon, "banner": e.banner,
+                "id": e.id, "name": e.name, "icon": e.icon, "banner": e.banner, "cover": e.cover,
                 "roblox_url": e.roblox_url, "secs": v, "launcher": e.launcher,
             })),
             "games": vis.iter().filter(|e| totals.get(&e.id).is_some_and(|t| t.total() > 0)).count(),
@@ -840,7 +859,7 @@ impl Model {
                 json!({
                     "id": e.id, "name": e.name, "launcher": e.launcher, "runner": e.runner,
                     "roblox_url": e.roblox_url, "secondary_url": e.secondary_url, "place_ids": e.place_ids,
-                    "raw_name": e.raw_name, "ignored": e.ignored, "hidden": e.hidden,
+                    "raw_name": e.raw_name, "ignored": e.ignored, "hidden": e.hidden, "tags": e.tags,
                     "tracked_secs": t.tracked, "baseline_secs": t.baseline, "sessions": t.sessions,
                     "avg_fps": t.avg_fps(),
                     "first_played": first_played_is_real(self.tz, t.first_played, self.now).then_some(tz::iso(self.tz, t.first_played)),

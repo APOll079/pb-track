@@ -109,6 +109,31 @@ ignore = []
 ignore_ports = []
 "#;
 
+const ARTWORK_BLOCK: &str = r#"
+[artwork]
+# Covers, banners and icons come from local files first (Steam's library cache,
+# Lutris, Heroic, Flatpak icons). remote = false never downloads anything.
+remote = true
+# Steam store art (cdn.cloudflare.steamstatic.com) for Steam games (needs remote).
+steam_cdn = true
+# Genre tags from the Roblox games API and the Steam store (needs remote).
+fetch_genres = true
+# Don't retry an image that wasn't available remotely sooner than this many days.
+retry_days = 7
+"#;
+const SYNC_BLOCK: &str = r#"
+[sync]
+# off | push (this desktop sends its data to a pb-track server) | receive (this is the server).
+# Environment overrides: PB_TRACK_SYNC_MODE, PB_TRACK_SYNC_URL, PB_TRACK_SYNC_TOKEN.
+mode = "off"
+# push: the server's address, e.g. "http://pb-track.lan:7842".
+server_url = ""
+# Shared secret, the same on both sides. Never shown in the dashboard.
+token = ""
+# push: a full data push this often (60–86400 s); live status every live_secs while playing.
+interval_secs = 300
+live_secs = 5
+"#;
 const UI_BLOCK: &str = r#"
 [ui]
 # Custom dashboard title (empty = "pb-track").
@@ -180,9 +205,14 @@ log_dirs = []
 
 [web]
 # Local dashboard served by `pb-track daemon` (and `pb-track web`).
+# Environment overrides: PB_TRACK_BIND, PB_TRACK_PORT.
 enabled = true
 bind = "127.0.0.1"
 port = 7842
+# With a non-loopback bind: extra host names the dashboard answers to (globs
+# allowed). IP addresses, single-label names and .lan/.local/.home.arpa/.internal
+# names are always accepted.
+allowed_hosts = []
 
 [backup]
 # Weekly consistent SQLite snapshots in ~/.local/share/pb-track/backups/
@@ -298,6 +328,29 @@ resolve_names = true
 ignore = []
 # Remote ports that are never a game server for you (DNS/HTTP(S) are always skipped).
 ignore_ports = []
+
+[artwork]
+# Covers, banners and icons come from local files first (Steam's library cache,
+# Lutris, Heroic, Flatpak icons). remote = false never downloads anything.
+remote = true
+# Steam store art (cdn.cloudflare.steamstatic.com) for Steam games (needs remote).
+steam_cdn = true
+# Genre tags from the Roblox games API and the Steam store (needs remote).
+fetch_genres = true
+# Don't retry an image that wasn't available remotely sooner than this many days.
+retry_days = 7
+
+[sync]
+# off | push (this desktop sends its data to a pb-track server) | receive (this is the server).
+# Environment overrides: PB_TRACK_SYNC_MODE, PB_TRACK_SYNC_URL, PB_TRACK_SYNC_TOKEN.
+mode = "off"
+# push: the server's address, e.g. "http://pb-track.lan:7842".
+server_url = ""
+# Shared secret, the same on both sides. Never shown in the dashboard.
+token = ""
+# push: a full data push this often (60–86400 s); live status every live_secs while playing.
+interval_secs = 300
+live_secs = 5
 "#;
 
 /// Anti-cheat wrappers, bootstrappers and crash reporters that start or sit next
@@ -394,6 +447,69 @@ pub struct Config {
     pub mangohud: MangohudConfig,
     pub ui: UiConfig,
     pub servers: ServersConfig,
+    pub artwork: ArtworkConfig,
+    pub sync: SyncConfig,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default)]
+pub struct ArtworkConfig {
+    pub remote: bool,
+    pub steam_cdn: bool,
+    pub fetch_genres: bool,
+    pub retry_days: i64,
+}
+
+impl Default for ArtworkConfig {
+    fn default() -> Self {
+        ArtworkConfig { remote: true, steam_cdn: true, fetch_genres: true, retry_days: 7 }
+    }
+}
+
+#[derive(Clone, Deserialize)]
+#[serde(default)]
+pub struct SyncConfig {
+    pub mode: String,
+    pub server_url: String,
+    pub token: String,
+    pub interval_secs: u64,
+    pub live_secs: u64,
+}
+
+impl Default for SyncConfig {
+    fn default() -> Self {
+        SyncConfig { mode: "off".into(), server_url: String::new(), token: String::new(), interval_secs: 300, live_secs: 5 }
+    }
+}
+
+// Hand-written so the token never ends up in a log line via {:?}.
+impl std::fmt::Debug for SyncConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SyncConfig")
+            .field("mode", &self.mode)
+            .field("server_url", &self.server_url)
+            .field("token_set", &!self.token.is_empty())
+            .field("interval_secs", &self.interval_secs)
+            .field("live_secs", &self.live_secs)
+            .finish()
+    }
+}
+
+impl SyncConfig {
+    pub fn is_push(&self) -> bool {
+        self.mode == "push"
+    }
+    pub fn is_receive(&self) -> bool {
+        self.mode == "receive"
+    }
+    /// "standalone", "push" or "receive" (what /api/live reports).
+    pub fn mode_label(&self) -> &'static str {
+        match self.mode.as_str() {
+            "push" => "push",
+            "receive" => "receive",
+            _ => "standalone",
+        }
+    }
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -553,11 +669,19 @@ pub struct WebConfig {
     pub enabled: bool,
     pub bind: String,
     pub port: u16,
+    pub allowed_hosts: Vec<String>,
 }
 
 impl Default for WebConfig {
     fn default() -> Self {
-        WebConfig { enabled: true, bind: "127.0.0.1".into(), port: 7842 }
+        WebConfig { enabled: true, bind: "127.0.0.1".into(), port: 7842, allowed_hosts: Vec::new() }
+    }
+}
+
+impl WebConfig {
+    /// Bound to loopback only (the default): the dashboard is private to this machine.
+    pub fn loopback(&self) -> bool {
+        matches!(self.bind.trim(), "127.0.0.1" | "localhost" | "::1" | "[::1]") || self.bind.starts_with("127.")
     }
 }
 
@@ -607,6 +731,8 @@ impl Default for Config {
             mangohud: MangohudConfig::default(),
             ui: UiConfig::default(),
             servers: ServersConfig::default(),
+            artwork: ArtworkConfig::default(),
+            sync: SyncConfig::default(),
         }
     }
 }
@@ -655,7 +781,35 @@ impl Config {
         m.max_frametime_ms = m.max_frametime_ms.clamp(10.0, 10_000.0);
         m.log_interval_ms = m.log_interval_ms.clamp(10, 10_000);
         cfg.servers.min_secs = cfg.servers.min_secs.clamp(5, 600);
+        cfg.artwork.retry_days = cfg.artwork.retry_days.clamp(1, 365);
+        cfg.apply_env();
+        let s = &mut cfg.sync;
+        s.interval_secs = s.interval_secs.clamp(60, 86_400);
+        s.live_secs = s.live_secs.clamp(2, 300);
+        if !matches!(s.mode.as_str(), "off" | "push" | "receive") {
+            s.mode = "off".into();
+        }
         Ok(cfg)
+    }
+
+    /// Deployment overrides from the environment (containers, systemd drop-ins).
+    pub fn apply_env(&mut self) {
+        let var = |k: &str| std::env::var(k).ok().map(|v| v.trim().to_string()).filter(|v| !v.is_empty());
+        if let Some(b) = var("PB_TRACK_BIND") {
+            self.web.bind = b;
+        }
+        if let Some(p) = var("PB_TRACK_PORT").and_then(|p| p.parse().ok()) {
+            self.web.port = p;
+        }
+        if let Some(m) = var("PB_TRACK_SYNC_MODE") {
+            self.sync.mode = m.to_lowercase();
+        }
+        if let Some(t) = var("PB_TRACK_SYNC_TOKEN") {
+            self.sync.token = t;
+        }
+        if let Some(u) = var("PB_TRACK_SYNC_URL") {
+            self.sync.server_url = u;
+        }
     }
 
     /// Effective /proc poll interval in milliseconds.
@@ -798,6 +952,8 @@ fn add_missing_sections(path: &Path) {
         ("[mangohud]", MANGOHUD_BLOCK),
         ("[ui]", UI_BLOCK),
         ("[servers]", SERVERS_BLOCK),
+        ("[artwork]", ARTWORK_BLOCK),
+        ("[sync]", SYNC_BLOCK),
     ] {
         if !has(name) {
             extra.push_str(block);
@@ -939,6 +1095,27 @@ mod tests {
         let c: Config = toml::from_str(DEFAULT_CONFIG).unwrap();
         assert!(c.exclude_steam);
         assert_eq!(c.poll_interval_secs, 5);
+    }
+
+    #[test]
+    fn env_overrides_and_sync_defaults() {
+        let (_g, root) = crate::util::test_env();
+        let path = root.join("config/c.toml");
+        std::fs::write(&path, DEFAULT_CONFIG).unwrap();
+        let c = Config::load_from(&path).unwrap();
+        assert_eq!(c.sync.mode_label(), "standalone");
+        assert!(c.web.loopback());
+        std::env::set_var("PB_TRACK_BIND", "0.0.0.0");
+        std::env::set_var("PB_TRACK_SYNC_MODE", "receive");
+        std::env::set_var("PB_TRACK_SYNC_TOKEN", "t0k3n");
+        let c = Config::load_from(&path).unwrap();
+        for k in ["PB_TRACK_BIND", "PB_TRACK_SYNC_MODE", "PB_TRACK_SYNC_TOKEN"] {
+            std::env::remove_var(k);
+        }
+        assert!(!c.web.loopback());
+        assert!(c.sync.is_receive());
+        assert_eq!(c.sync.token, "t0k3n");
+        assert!(!format!("{:?}", c.sync).contains("t0k3n"));
     }
 
     #[test]

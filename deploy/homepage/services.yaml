@@ -1,0 +1,31 @@
+# gethomepage.dev service entry for pb-track. Merge into your homepage services.yaml.
+# Replace pb-track.lan with your server's LAN name or IP.
+- Gaming:
+    - pb-track:
+        icon: mdi-gamepad-variant-outline
+        href: http://pb-track.lan:7842/
+        description: Playtime tracker
+        siteMonitor: http://pb-track.lan:7842/api/homepage
+        widget:
+          type: customapi
+          url: http://pb-track.lan:7842/api/homepage
+          refreshInterval: 15000
+          method: GET
+          display: list        # list shows all five rows; block shows at most four
+          mappings:
+            - field: status
+              label: Status
+              format: text
+            - field: game
+              label: Playing
+              format: text
+            - field: today
+              label: Today
+              format: text
+            - field: week
+              label: This week
+              format: text
+            - field: streak_days
+              label: Streak
+              format: number
+              suffix: " days"

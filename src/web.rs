@@ -3,7 +3,10 @@
 //! All HTML/CSS/JS/SVG is embedded in the binary. Mutating requests must carry
 //! `X-PB-Track: 1` (a custom header browsers won't send cross-site without a
 //! CORS preflight we never grant), and the Host header must be a loopback name,
-//! which blocks DNS-rebinding.
+//! which blocks DNS-rebinding. When bound to a LAN address (server / Docker),
+//! the Host must be an IP literal, a single-label or local-domain name, or one
+//! of `[web] allowed_hosts`. In receive (server) mode every write except the
+//! token-authenticated `/api/sync/*` is refused: the desktop agent owns the data.
 
 use anyhow::{Context, Result};
 use axum::{
@@ -34,6 +37,9 @@ const APP_JS: &str = include_str!("../web/app.js");
 struct AppState {
     db: Mutex<Db>,
     port: u16,
+    loopback: bool,
+    allowed_hosts: Vec<String>,
+    read_only: bool,
 }
 
 type St = Arc<AppState>;
@@ -58,17 +64,67 @@ fn with_model<F: FnOnce(&Model) -> Value>(st: &St, f: F) -> Response {
     }
 }
 
-async fn guard(State(st): State<St>, req: Request, next: Next) -> Response {
-    let host = req.headers().get(header::HOST).and_then(|h| h.to_str().ok()).unwrap_or("");
-    let host_name = host.rsplit_once(':').map(|(h, _)| h).unwrap_or(host);
-    let port_ok = host.rsplit_once(':').map(|(_, p)| p == st.port.to_string()).unwrap_or(true);
-    if !(matches!(host_name, "127.0.0.1" | "localhost" | "[::1]") && port_ok) {
-        return err(StatusCode::FORBIDDEN, "pb-track only answers on localhost");
+/// Split "name:port" / "[v6]:port" into (name, port).
+fn split_host(host: &str) -> (&str, Option<&str>) {
+    if let Some(rest) = host.strip_prefix('[') {
+        if let Some((h, tail)) = rest.split_once(']') {
+            return (h, tail.strip_prefix(':'));
+        }
     }
-    if req.method() != Method::GET && req.method() != Method::HEAD {
+    match host.rsplit_once(':') {
+        Some((h, p)) if !h.contains(':') => (h, Some(p)),
+        _ => (host, None),
+    }
+}
+
+/// Is `host` (from the Host header) acceptable for this bind?
+pub fn host_allowed(host: &str, port: u16, loopback: bool, allowed: &[String]) -> bool {
+    let (name, p) = split_host(host.trim());
+    let name = name.trim_end_matches('.').to_ascii_lowercase();
+    if loopback {
+        let port_ok = p.is_none_or(|p| p == port.to_string());
+        return port_ok && matches!(name.as_str(), "127.0.0.1" | "localhost" | "::1");
+    }
+    if name.is_empty() || !name.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | ':' | '_')) {
+        return false;
+    }
+    // Behind a reverse proxy the port may differ from ours, but it must still be a port.
+    if p.is_some_and(|p| !p.parse::<u16>().is_ok_and(|n| n > 0)) {
+        return false;
+    }
+    name.parse::<std::net::IpAddr>().is_ok()
+        || name == "localhost"
+        || !name.contains('.')
+        || [".lan", ".local", ".home.arpa", ".internal", ".localdomain", ".home"].iter().any(|s| name.ends_with(s))
+        || allowed.iter().any(|a| crate::util::glob_match(&a.trim().to_ascii_lowercase(), &name))
+}
+
+fn read_only_err() -> Response {
+    (
+        StatusCode::FORBIDDEN,
+        Json(json!({ "error": "this pb-track is a read-only server (sync receive mode); change data on the desktop", "read_only": true })),
+    )
+        .into_response()
+}
+
+async fn guard(State(st): State<St>, req: Request, next: Next) -> Response {
+    let path = req.uri().path();
+    // Agent endpoints authenticate with the sync token instead.
+    let token_route = matches!(path, "/api/sync/push" | "/api/sync/live");
+    let host = req.headers().get(header::HOST).and_then(|h| h.to_str().ok()).unwrap_or("");
+    if !token_route && !host_allowed(host, st.port, st.loopback, &st.allowed_hosts) {
+        return err(
+            StatusCode::FORBIDDEN,
+            if st.loopback { "pb-track only answers on localhost" } else { "unknown Host; add it to [web] allowed_hosts" },
+        );
+    }
+    if req.method() != Method::GET && req.method() != Method::HEAD && !token_route {
         let ok = req.headers().get("x-pb-track").is_some_and(|v| v == "1");
         if !ok {
             return err(StatusCode::FORBIDDEN, "missing X-PB-Track header");
+        }
+        if st.read_only && !matches!(path, "/api/db/verify" | "/api/db/backup") {
+            return read_only_err();
         }
     }
     next.run(req).await
@@ -82,8 +138,15 @@ fn asset(body: &'static str, ctype: &'static str) -> Response {
         .into_response()
 }
 
-pub fn router(db: Db, port: u16) -> Router {
-    let st = Arc::new(AppState { db: Mutex::new(db), port });
+pub fn router(db: Db, cfg: &Config) -> Router {
+    let st = Arc::new(AppState {
+        db: Mutex::new(db),
+        port: cfg.web.port,
+        loopback: cfg.web.loopback(),
+        allowed_hosts: cfg.web.allowed_hosts.clone(),
+        read_only: cfg.sync.is_receive(),
+    });
+    let big = || axum::extract::DefaultBodyLimit::max(BUNDLE_MAX as usize);
     Router::new()
         .route("/", get(|| async { asset(INDEX_HTML, "text/html; charset=utf-8") }))
         .route("/app.css", get(|| async { asset(APP_CSS, "text/css; charset=utf-8") }))
@@ -119,6 +182,30 @@ pub fn router(db: Db, port: u16) -> Router {
         .route("/api/export.json", get(api_export_json))
         .route("/api/export.csv", get(api_export_csv))
         .route("/media/{file}", get(api_media))
+        .route("/api/artwork/status", get(api_artwork_status))
+        .route("/api/artwork/refresh", post(api_artwork_refresh))
+        .route("/api/artwork/url", post(api_artwork_url))
+        .route("/api/artwork/reset", post(api_artwork_reset))
+        .route("/api/artwork/{id}", get(api_artwork))
+        .route("/api/tags", get(|State(st): State<St>| async move { with_model(&st, crate::stats::tags) }))
+        .route("/api/games/tags", post(api_games_tags))
+        .route("/api/stats", get(api_stats))
+        .route("/api/homepage", get(api_homepage))
+        .route("/api/bulk", post(api_bulk))
+        .route("/api/sessions/bulk", post(api_sessions_bulk))
+        .route("/api/ops", get(api_ops))
+        .route("/api/ops/{id}/undo", post(api_undo))
+        .route("/api/rules", get(api_rules).post(api_rule_add))
+        .route("/api/rules/apply", post(api_rules_apply))
+        .route("/api/rules/{id}", post(api_rule_set).delete(api_rule_delete))
+        .route("/api/db/status", get(api_db_status))
+        .route("/api/db/verify", post(api_db_verify))
+        .route("/api/db/backup", post(api_db_backup))
+        .route("/api/bundle/export", get(api_bundle_export))
+        .route("/api/bundle/import", post(api_bundle_import).layer(big()))
+        .route("/api/sync/push", post(api_sync_push).layer(big()))
+        .route("/api/sync/live", post(api_sync_live))
+        .route("/api/sync/status", get(api_sync_status))
         .layer(middleware::from_fn_with_state(st.clone(), guard))
         .layer(axum::extract::DefaultBodyLimit::max(16 * 1024 * 1024))
         .with_state(st)
@@ -133,7 +220,7 @@ pub fn url(cfg: &Config) -> String {
 pub async fn spawn(cfg: &Config) -> Result<String> {
     let addr = format!("{}:{}", cfg.web.bind, cfg.web.port);
     let listener = tokio::net::TcpListener::bind(&addr).await.with_context(|| format!("binding {addr}"))?;
-    let app = router(Db::open()?, cfg.web.port);
+    let app = router(Db::open()?, cfg);
     crate::theme::watch_path(cfg.theme.colors_path());
     tokio::spawn(async move {
         if let Err(e) = axum::serve(listener, app).await {
@@ -177,6 +264,7 @@ async fn api_live(State(st): State<St>) -> Response {
                             "id": id, "name": name, "launcher": "roblox", "launcher_label": "Roblox",
                             "icon": media::url_for(&id, &name, Kind::Icon),
                             "banner": media::url_for(&id, &name, Kind::Banner),
+                            "cover": media::url_for(&id, &name, Kind::Cover),
                             "started_at": e.started_at, "app_started_at": g.started_at,
                             "roblox_url": rg.as_ref().map(|g| g.roblox_url.clone()).or(e.roblox_url.clone()),
                             "secondary_url": rg.as_ref().and_then(|g| g.secondary_url.clone()),
@@ -211,6 +299,7 @@ async fn api_live(State(st): State<St>) -> Response {
                 "source": g.source, "runtime": g.runtime,
                 "icon": media::url_for(&id, &name, Kind::Icon),
                 "banner": media::url_for(&id, &name, Kind::Banner),
+                "cover": media::url_for(&id, &name, Kind::Cover),
                 "started_at": g.started_at, "roblox_url": null, "in_menus": false,
                 "perf": g.perf, "server": g.server,
             }));
@@ -240,8 +329,24 @@ async fn api_live(State(st): State<St>) -> Response {
             "graph_points": cfg.ui.graph_points, "top_games": cfg.ui.top_games, "sessions_page": cfg.ui.sessions_page,
         },
         "title": cfg.title(),
+        "mode": cfg.sync.mode_label(),
+        "read_only": cfg.sync.is_receive(),
+        "mirror": mirror_json(&cfg, state.as_ref(), now),
     }))
     .into_response()
+}
+
+/// What a receiving server knows about the desktop agent's live state.
+fn mirror_json(cfg: &Config, s: Option<&LiveState>, now: i64) -> Value {
+    let seen = s.filter(|s| s.mirrored).and_then(|s| s.mirrored_at);
+    if !cfg.sync.is_receive() && seen.is_none() {
+        return Value::Null;
+    }
+    json!({
+        "seen_at": seen,
+        "seen_label": seen.map(crate::util::fmt_ago),
+        "stale": seen.is_none_or(|t| now - t > crate::state::MIRROR_STALE_SECS),
+    })
 }
 
 #[derive(Deserialize)]
@@ -406,7 +511,11 @@ async fn api_insights(State(st): State<St>, Query(q): Query<InsQ>) -> Response {
 }
 
 async fn api_manage(State(st): State<St>) -> Response {
-    with_model(&st, |m| {
+    let cfg = Config::load_or_create().unwrap_or_default();
+    let db = st.db.lock().unwrap();
+    let r = (|| -> Result<Value> {
+        let m = Model::load(&db, &cfg)?;
+        let art = db.art_rows()?;
         let t = m.totals();
         let row = |e: &crate::report::Entry| {
             let tt = t.get(&e.id).cloned().unwrap_or_default();
@@ -415,6 +524,10 @@ async fn api_manage(State(st): State<St>) -> Response {
                 "launcher_label": launcher_label(&e.launcher), "runner": e.runner,
                 "raw_name": e.raw_name, "exe_path": e.exe_path, "merged_from": e.merged_from,
                 "ignored": e.ignored, "hidden": e.hidden, "icon": e.icon, "has_art": e.has_art,
+                "cover": e.cover, "has_cover": e.has_cover, "banner": e.banner, "has_banner": e.has_banner, "tags": e.tags,
+                "art_sources": crate::artwork::sources_of(&art, &e.id),
+                "flags": crate::ops::flags(&cfg, e, tt.total()),
+                "last_played_label": (tt.last_played > 0).then(|| crate::tz::when_label(m.tz, tt.last_played, m.now)),
                 "roblox_url": e.roblox_url, "secondary_url": e.secondary_url, "place_ids": e.place_ids,
                 "total_secs": tt.total(), "sessions": tt.sessions,
             })
@@ -424,8 +537,18 @@ async fn api_manage(State(st): State<St>) -> Response {
         let by_total = |a: &Value, b: &Value| b["total_secs"].as_i64().cmp(&a["total_secs"].as_i64());
         apps.sort_by(by_total);
         rbx.sort_by(by_total);
-        json!({ "apps": apps, "roblox": rbx, "media": media::cached_count() })
-    })
+        let c = media::cached_count();
+        Ok(json!({
+            "apps": apps, "roblox": rbx,
+            "media": { "icon": c[0], "cover": c[1], "banner": c[2] },
+            "rules": crate::ops::rules_json(&db, &m)?,
+            "ops": crate::ops::ops_list(&db, m.tz, 20)?,
+        }))
+    })();
+    match r {
+        Ok(v) => Json(v).into_response(),
+        Err(e) => err(StatusCode::INTERNAL_SERVER_ERROR, format!("{e:#}")),
+    }
 }
 
 #[derive(Deserialize)]
@@ -544,12 +667,15 @@ struct MediaQ {
     kind: Option<String>,
 }
 
-async fn api_upload(Path(id): Path<String>, Query(q): Query<MediaQ>, body: Bytes) -> Response {
+async fn api_upload(State(st): State<St>, Path(id): Path<String>, Query(q): Query<MediaQ>, body: Bytes) -> Response {
     let Some(kind) = q.kind.as_deref().and_then(Kind::parse) else {
-        return err(StatusCode::BAD_REQUEST, "kind must be icon or banner");
+        return err(StatusCode::BAD_REQUEST, "kind must be icon, cover or banner");
     };
     if id.contains('/') || id.contains("..") {
         return err(StatusCode::BAD_REQUEST, "bad id");
+    }
+    if let Err(e) = known_game(&st, &id) {
+        return err(StatusCode::NOT_FOUND, format!("{e:#}"));
     }
     match media::save_custom(&id, kind, &body) {
         Ok(f) => Json(json!({ "ok": true, "file": f, "url": media::url_for(&id, &id, kind) })).into_response(),
@@ -559,8 +685,8 @@ async fn api_upload(Path(id): Path<String>, Query(q): Query<MediaQ>, body: Bytes
 
 async fn api_media_refresh() -> Response {
     let cfg = Config::load_or_create().unwrap_or_default();
-    media::spawn_refresh(cfg);
-    Json(json!({ "ok": true, "started": true })).into_response()
+    let started = crate::artwork::spawn_refresh(cfg, None, false);
+    Json(json!({ "ok": true, "started": started })).into_response()
 }
 
 async fn api_delete_session(State(st): State<St>, Path(id): Path<String>) -> Response {
@@ -652,7 +778,7 @@ struct MonoQ {
 
 async fn api_media(Path(file): Path<String>, Query(q): Query<MonoQ>) -> Response {
     if file == "mono.svg" {
-        let svg = media::monogram_svg(q.n.as_deref().unwrap_or("?"), q.w.unwrap_or(0) == 1);
+        let svg = media::monogram_svg(q.n.as_deref().unwrap_or("?"), q.w.unwrap_or(0).min(2));
         return (
             [(header::CONTENT_TYPE, "image/svg+xml"), (header::CACHE_CONTROL, "public, max-age=86400")],
             svg,
@@ -752,10 +878,11 @@ async fn api_settings_status(State(st): State<St>) -> Response {
     .into_response()
 }
 
+/// config.toml without secrets (sync token, SteamGridDB key).
 async fn api_settings_export() -> Response {
-    match std::fs::read_to_string(crate::config::config_path()) {
+    match std::fs::read_to_string(crate::config::config_path()).map_err(anyhow::Error::from).and_then(|t| crate::bundle::strip_secrets(&t)) {
         Ok(t) => download(t, "application/toml; charset=utf-8", "pb-track-config.toml"),
-        Err(e) => err(StatusCode::NOT_FOUND, e),
+        Err(e) => err(StatusCode::NOT_FOUND, format!("{e:#}")),
     }
 }
 
@@ -801,5 +928,559 @@ async fn api_stores_import(State(st): State<St>) -> Response {
     match crate::stores::import_playtime(&db, &cfg) {
         Ok((n, secs)) => Json(json!({ "ok": true, "games": n, "seconds": secs })).into_response(),
         Err(e) => bad(e),
+    }
+}
+
+// ---------------- v8: artwork, stats, data management, bundles, sync ----------------
+
+/// Largest bundle accepted by /api/bundle/import and /api/sync/push.
+pub const BUNDLE_MAX: u64 = 2 << 30;
+
+fn ok_json(r: Result<Value>) -> Response {
+    match r {
+        Ok(v) => Json(v).into_response(),
+        Err(e) => bad(e),
+    }
+}
+
+fn ok_unit(r: Result<()>) -> Response {
+    ok_json(r.map(|_| json!({ "ok": true })))
+}
+
+fn kind_of(s: &str) -> Result<Kind> {
+    Kind::parse(s).context("kind must be icon, cover or banner")
+}
+
+/// The id must name a game in the library (no orphaned artwork files).
+fn known_game(st: &St, id: &str) -> Result<()> {
+    let cfg = Config::load_or_create().unwrap_or_default();
+    let db = st.db.lock().unwrap();
+    let m = Model::load(&db, &cfg)?;
+    m.entry(id).with_context(|| format!("no such game {id}"))?;
+    Ok(())
+}
+
+fn game_id_ok(id: &str) -> Result<()> {
+    if id.is_empty() || id.len() > 300 || id.contains('/') || id.contains("..") || id.chars().any(char::is_control) {
+        anyhow::bail!("bad game id");
+    }
+    Ok(())
+}
+
+async fn api_artwork(State(st): State<St>, Path(id): Path<String>) -> Response {
+    let cfg = Config::load_or_create().unwrap_or_default();
+    let db = st.db.lock().unwrap();
+    ok_json((|| {
+        let m = Model::load(&db, &cfg)?;
+        let e = m.entry(&id).with_context(|| format!("no such game {id}"))?;
+        crate::artwork::game_view(&db, &e.id, &e.name)
+    })())
+}
+
+async fn api_artwork_status(State(st): State<St>) -> Response {
+    let cfg = Config::load_or_create().unwrap_or_default();
+    let db = st.db.lock().unwrap();
+    ok_json((|| {
+        let m = Model::load(&db, &cfg)?;
+        let ids: Vec<String> = m.entries.iter().filter(|e| m.visible(e)).map(|e| e.id.clone()).collect();
+        Ok(crate::artwork::status_view(&cfg, &ids))
+    })())
+}
+
+#[derive(Deserialize, Default)]
+struct ArtRefreshB {
+    ids: Option<Vec<String>>,
+    #[serde(default)]
+    force: bool,
+}
+
+async fn api_artwork_refresh(body: Option<Json<ArtRefreshB>>) -> Response {
+    let b = body.map(|Json(b)| b).unwrap_or_default();
+    let cfg = Config::load_or_create().unwrap_or_default();
+    let ids = b.ids.map(|v| v.into_iter().collect());
+    Json(json!({ "ok": true, "started": crate::artwork::spawn_refresh(cfg, ids, b.force) })).into_response()
+}
+
+#[derive(Deserialize)]
+struct ArtUrlB {
+    id: String,
+    kind: String,
+    url: String,
+}
+
+/// Download an image server-side (SSRF-guarded) and save it as the custom art.
+async fn api_artwork_url(State(st): State<St>, Json(b): Json<ArtUrlB>) -> Response {
+    if game_id_ok(&b.id).is_ok() {
+        if let Err(e) = known_game(&st, &b.id) {
+            return err(StatusCode::NOT_FOUND, format!("{e:#}"));
+        }
+    }
+    let r = async {
+        game_id_ok(&b.id)?;
+        let kind = kind_of(&b.kind)?;
+        let bytes = crate::artwork::fetch_public_image(&b.url, 15 * 1024 * 1024, 15).await?;
+        media::save_custom(&b.id, kind, &bytes)?;
+        let db = st.db.lock().unwrap();
+        db.record_art(&crate::db::ArtRow {
+            game_id: b.id.clone(),
+            kind: kind.as_str().into(),
+            source: "custom".into(),
+            file: media::find_custom(&b.id, kind).map(|f| f.0),
+            origin: crate::artwork::check_url(&b.url).ok().map(|u| u.to_string()),
+            status: "ok".into(),
+            error: None,
+            fetched_at: crate::util::now(),
+        })?;
+        Ok::<_, anyhow::Error>(json!({ "ok": true, "url": media::url_for(&b.id, &b.id, kind) }))
+    }
+    .await;
+    ok_json(r)
+}
+
+#[derive(Deserialize)]
+struct ArtResetB {
+    id: String,
+    kind: Option<String>,
+}
+
+/// Drop custom art (one kind or all) and pull the automatic art again.
+async fn api_artwork_reset(State(st): State<St>, Json(b): Json<ArtResetB>) -> Response {
+    if let Err(e) = game_id_ok(&b.id) {
+        return bad(e);
+    }
+    let kinds: Vec<Kind> = match b.kind.as_deref().filter(|k| !k.is_empty()) {
+        Some(k) => match kind_of(k) {
+            Ok(k) => vec![k],
+            Err(e) => return bad(e),
+        },
+        None => Kind::ALL.to_vec(),
+    };
+    if let Err(e) = known_game(&st, &b.id) {
+        return err(StatusCode::NOT_FOUND, format!("{e:#}"));
+    }
+    let r = (|| {
+        let db = st.db.lock().unwrap();
+        for k in &kinds {
+            media::remove_custom(&b.id, *k);
+            db.conn.execute("DELETE FROM artwork WHERE game_id = ?1 AND kind = ?2", rusqlite::params![b.id, k.as_str()])?;
+        }
+        let cfg = Config::load_or_create().unwrap_or_default();
+        crate::artwork::spawn_refresh(cfg, Some([b.id.clone()].into_iter().collect()), true);
+        Ok(())
+    })();
+    ok_unit(r)
+}
+
+#[derive(Deserialize)]
+struct TagsB {
+    ids: Vec<String>,
+    #[serde(default)]
+    add: Vec<String>,
+    #[serde(default)]
+    remove: Vec<String>,
+}
+
+async fn api_games_tags(State(st): State<St>, Json(b): Json<TagsB>) -> Response {
+    let db = st.db.lock().unwrap();
+    ok_unit(crate::ops::edit_tags(&db, &b.ids, &b.add, &b.remove))
+}
+
+#[derive(Deserialize)]
+struct StatsQ {
+    launcher: Option<String>,
+    days: Option<String>,
+}
+
+async fn api_stats(State(st): State<St>, Query(q): Query<StatsQ>) -> Response {
+    let days = q.days.as_deref().and_then(|d| d.trim().parse::<i64>().ok()).filter(|d| *d > 0);
+    with_model(&st, |m| crate::stats::stats(m, q.launcher.as_deref().filter(|s| !s.is_empty()), days))
+}
+
+/// A Host / X-Forwarded-Host value, normalised, if it passes the router's
+/// Host guard and has a numeric port. Only the rebuilt value is ever echoed.
+fn clean_link_host(raw: &str, port: u16, loopback: bool, allowed: &[String]) -> Option<String> {
+    let raw = raw.trim();
+    if raw.is_empty() || raw.len() > 255 || !host_allowed(raw, port, loopback, allowed) {
+        return None;
+    }
+    let (name, p) = split_host(raw);
+    let name = name.trim_end_matches('.').to_ascii_lowercase();
+    if name.is_empty() || !name.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | ':' | '_')) {
+        return None;
+    }
+    let name = if name.contains(':') { format!("[{name}]") } else { name };
+    match p {
+        None => Some(name),
+        Some(p) => {
+            let p: u16 = p.parse().ok().filter(|p| *p > 0)?;
+            Some(format!("{name}:{p}"))
+        }
+    }
+}
+
+/// Base URL for `/api/homepage` links: X-Forwarded-Proto / X-Forwarded-Host
+/// (from a reverse proxy) when valid, else the Host header, else `fallback`.
+fn link_base(headers: &HeaderMap, port: u16, loopback: bool, allowed: &[String], fallback: &str) -> String {
+    let first = |name: &str| {
+        headers.get(name).and_then(|h| h.to_str().ok()).and_then(|v| v.split(',').next()).map(str::trim).filter(|v| !v.is_empty())
+    };
+    let scheme = match first("x-forwarded-proto").map(str::to_ascii_lowercase).as_deref() {
+        Some("https") => "https",
+        _ => "http",
+    };
+    let host = first("x-forwarded-host")
+        .and_then(|h| clean_link_host(h, port, loopback, allowed))
+        .or_else(|| first(header::HOST.as_str()).and_then(|h| clean_link_host(h, port, loopback, allowed)));
+    match host {
+        Some(h) => format!("{scheme}://{h}"),
+        None => fallback.to_string(),
+    }
+}
+
+async fn api_homepage(State(st): State<St>, headers: HeaderMap) -> Response {
+    let cfg = Config::load_or_create().unwrap_or_default();
+    let base = link_base(&headers, st.port, st.loopback, &st.allowed_hosts, &url(&cfg));
+    let live = LiveState::read();
+    let db = st.db.lock().unwrap();
+    ok_json((|| {
+        let m = Model::load(&db, &cfg)?;
+        let merges: HashMap<String, String> = db.app_merges()?.into_iter().collect();
+        Ok(crate::stats::homepage(&m, live.as_ref(), &merges, &base))
+    })())
+}
+
+async fn api_bulk(State(st): State<St>, Json(b): Json<crate::ops::BulkReq>) -> Response {
+    let cfg = Config::load_or_create().unwrap_or_default();
+    let db = st.db.lock().unwrap();
+    ok_json(crate::ops::bulk(&db, &cfg, &b))
+}
+
+async fn api_sessions_bulk(State(st): State<St>, Json(b): Json<crate::ops::SessionsReq>) -> Response {
+    let cfg = Config::load_or_create().unwrap_or_default();
+    let db = st.db.lock().unwrap();
+    ok_json(crate::ops::sessions_bulk(&db, &cfg, &b))
+}
+
+async fn api_ops(State(st): State<St>) -> Response {
+    let tz = Config::load_or_create().unwrap_or_default().tz();
+    let db = st.db.lock().unwrap();
+    ok_json(crate::ops::ops_list(&db, tz, 50).map(|ops| json!({ "ops": ops })))
+}
+
+async fn api_undo(State(st): State<St>, Path(id): Path<i64>) -> Response {
+    let db = st.db.lock().unwrap();
+    ok_unit(crate::ops::undo(&db, id))
+}
+
+async fn api_rules(State(st): State<St>) -> Response {
+    let cfg = Config::load_or_create().unwrap_or_default();
+    let db = st.db.lock().unwrap();
+    ok_json(Model::load(&db, &cfg).and_then(|m| crate::ops::rules_json(&db, &m)).map(|r| json!({ "rules": r })))
+}
+
+#[derive(Deserialize)]
+struct RuleB {
+    kind: String,
+    pattern: String,
+    target: Option<String>,
+}
+
+async fn api_rule_add(State(st): State<St>, Json(b): Json<RuleB>) -> Response {
+    let db = st.db.lock().unwrap();
+    ok_json(crate::ops::add_rule(&db, &b.kind, &b.pattern, b.target.as_deref()).map(|id| json!({ "ok": true, "id": id })))
+}
+
+#[derive(Deserialize)]
+struct RuleSetB {
+    enabled: bool,
+}
+
+async fn api_rule_set(State(st): State<St>, Path(id): Path<i64>, Json(b): Json<RuleSetB>) -> Response {
+    let db = st.db.lock().unwrap();
+    ok_unit(crate::ops::set_rule_enabled(&db, id, b.enabled))
+}
+
+async fn api_rule_delete(State(st): State<St>, Path(id): Path<i64>) -> Response {
+    let db = st.db.lock().unwrap();
+    ok_unit(crate::ops::delete_rule(&db, id))
+}
+
+#[derive(Deserialize, Default)]
+struct PreviewB {
+    #[serde(default)]
+    preview: bool,
+}
+
+async fn api_rules_apply(State(st): State<St>, body: Option<Json<PreviewB>>) -> Response {
+    let b = body.map(|Json(b)| b).unwrap_or_default();
+    let cfg = Config::load_or_create().unwrap_or_default();
+    let db = st.db.lock().unwrap();
+    ok_json(crate::ops::apply_rules(&db, &cfg, b.preview))
+}
+
+async fn api_db_status(State(st): State<St>) -> Response {
+    let cfg = Config::load_or_create().unwrap_or_default();
+    let db = st.db.lock().unwrap();
+    ok_json(crate::backup::status(&db, &cfg))
+}
+
+async fn api_db_verify(State(st): State<St>) -> Response {
+    let cfg = Config::load_or_create().unwrap_or_default();
+    let db = st.db.lock().unwrap();
+    ok_json(crate::backup::verify(&db, &cfg))
+}
+
+async fn api_db_backup(State(st): State<St>) -> Response {
+    let cfg = Config::load_or_create().unwrap_or_default();
+    let db = st.db.lock().unwrap();
+    ok_json(crate::backup::run_now(&db, cfg.backup.keep.max(1)).map(|p| {
+        json!({ "ok": true, "name": p.file_name().and_then(|n| n.to_str()).unwrap_or("") })
+    }))
+}
+
+#[derive(Deserialize)]
+struct ExportQ {
+    media: Option<String>,
+}
+
+fn flag(v: &Option<String>, default: bool) -> bool {
+    match v.as_deref().map(str::trim) {
+        None | Some("") => default,
+        Some(s) => matches!(s, "1" | "true" | "yes" | "on"),
+    }
+}
+
+/// Stream a bundle built in a temp file (never held in memory).
+async fn api_bundle_export(State(st): State<St>, Query(q): Query<ExportQ>) -> Response {
+    let media = flag(&q.media, true);
+    let st2 = st.clone();
+    let built = tokio::task::spawn_blocking(move || -> Result<(std::fs::File, u64)> {
+        let tmp = crate::bundle::TempDir::new("export-http")?;
+        let path = tmp.0.join("bundle.tar");
+        {
+            let db = st2.db.lock().unwrap();
+            crate::bundle::export(&db, crate::bundle::ExportOpts { media, include_secrets: false }, &path)?;
+        }
+        let f = std::fs::File::open(&path)?;
+        let len = f.metadata()?.len();
+        // `tmp` is removed here; the open handle keeps the data readable.
+        Ok((f, len))
+    })
+    .await;
+    let (f, len) = match built {
+        Ok(Ok(v)) => v,
+        Ok(Err(e)) => return err(StatusCode::INTERNAL_SERVER_ERROR, format!("{e:#}")),
+        Err(e) => return err(StatusCode::INTERNAL_SERVER_ERROR, e),
+    };
+    let stream = tokio_util::io::ReaderStream::with_capacity(tokio::fs::File::from_std(f), 64 * 1024);
+    let mut h = HeaderMap::new();
+    h.insert(header::CONTENT_TYPE, HeaderValue::from_static("application/x-tar"));
+    h.insert(header::CONTENT_LENGTH, HeaderValue::from(len));
+    let disp = format!("attachment; filename=\"{}\"", crate::bundle::default_name());
+    h.insert(header::CONTENT_DISPOSITION, HeaderValue::from_str(&disp).unwrap());
+    (h, axum::body::Body::from_stream(stream)).into_response()
+}
+
+#[derive(Deserialize)]
+struct ImportQ {
+    dry_run: Option<String>,
+    mode: Option<String>,
+    config: Option<String>,
+    media: Option<String>,
+    force: Option<String>,
+}
+
+/// Spool the upload to a temp file, then import it off the async thread.
+async fn import_upload(st: St, body: axum::body::Body, opts: crate::bundle::ImportOpts) -> Result<Value> {
+    let tmp = crate::bundle::TempDir::new("upload")?;
+    let path = tmp.0.join("upload.tar");
+    crate::sync::spool(body, &path, BUNDLE_MAX).await?;
+    tokio::task::spawn_blocking(move || {
+        let _tmp = tmp;
+        let mut db = st.db.lock().unwrap();
+        crate::bundle::import(&mut db, &path, opts)
+    })
+    .await
+    .context("import task")?
+}
+
+async fn api_bundle_import(State(st): State<St>, Query(q): Query<ImportQ>, body: axum::body::Body) -> Response {
+    let mode = q.mode.as_deref().unwrap_or("replace");
+    if !matches!(mode, "replace" | "merge") {
+        return bad(anyhow::anyhow!("mode must be replace or merge"));
+    }
+    let opts = crate::bundle::ImportOpts {
+        dry_run: flag(&q.dry_run, false),
+        merge: mode == "merge",
+        config: flag(&q.config, true),
+        media: flag(&q.media, true),
+        force: flag(&q.force, true),
+        snapshot: true,
+    };
+    ok_json(import_upload(st, body, opts).await)
+}
+
+fn sync_auth(headers: &HeaderMap) -> std::result::Result<Config, Response> {
+    let cfg = Config::load_or_create().unwrap_or_default();
+    if !cfg.sync.is_receive() {
+        return Err(err(StatusCode::NOT_FOUND, "sync receive is off on this pb-track"));
+    }
+    let h = headers.get(header::AUTHORIZATION).and_then(|h| h.to_str().ok());
+    if !crate::sync::authorized(&cfg, h) {
+        return Err(err(StatusCode::UNAUTHORIZED, "bad or missing sync token"));
+    }
+    Ok(cfg)
+}
+
+#[derive(Deserialize)]
+struct PushQ {
+    media: Option<String>,
+}
+
+/// Desktop agent push: the bundle replaces this server's database.
+async fn api_sync_push(State(st): State<St>, headers: HeaderMap, Query(q): Query<PushQ>, body: axum::body::Body) -> Response {
+    if let Err(r) = sync_auth(&headers) {
+        return r;
+    }
+    let opts = crate::bundle::ImportOpts {
+        dry_run: false,
+        merge: false,
+        config: false,
+        media: flag(&q.media, true),
+        force: true,
+        snapshot: false,
+    };
+    let r = import_upload(st, body, opts).await;
+    if r.is_ok() {
+        let t = crate::util::now();
+        crate::sync::update_state(|s| {
+            s.agent_push_at = Some(t);
+            s.agent_seen_at = Some(t);
+            s.last_error = None;
+        });
+    } else if let Err(e) = &r {
+        let msg = format!("{e:#}");
+        crate::sync::update_state(|s| s.last_error = Some(msg.chars().take(300).collect()));
+    }
+    ok_json(r.map(|v| json!({ "ok": true, "applied": v["applied"], "incoming": v["incoming"] })))
+}
+
+async fn api_sync_live(headers: HeaderMap, body: Bytes) -> Response {
+    if let Err(r) = sync_auth(&headers) {
+        return r;
+    }
+    if body.len() > 1024 * 1024 {
+        return bad(anyhow::anyhow!("live state too large"));
+    }
+    ok_unit(crate::sync::receive_live(&body))
+}
+
+async fn api_sync_status() -> Response {
+    let cfg = Config::load_or_create().unwrap_or_default();
+    Json(crate::sync::status(&cfg)).into_response()
+}
+
+#[cfg(test)]
+mod guard_tests {
+    use super::*;
+
+    #[test]
+    fn hosts_for_loopback_and_lan_binds() {
+        assert!(host_allowed("127.0.0.1:7842", 7842, true, &[]));
+        assert!(host_allowed("localhost:7842", 7842, true, &[]));
+        assert!(host_allowed("[::1]:7842", 7842, true, &[]));
+        assert!(!host_allowed("127.0.0.1:9999", 7842, true, &[]));
+        assert!(!host_allowed("192.0.2.5:7842", 7842, true, &[]), "LAN names refused on a loopback bind");
+        assert!(host_allowed("192.0.2.5:7842", 7842, false, &[]));
+        assert!(host_allowed("[2001:db8::1]:7842", 7842, false, &[]));
+        assert!(host_allowed("pb-track:7842", 7842, false, &[]));
+        assert!(host_allowed("pb-track.lan", 7842, false, &[]));
+        assert!(host_allowed("pb-track.lan:443", 7842, false, &[]), "a proxy may use another port");
+        assert!(!host_allowed("192.0.2.5:x", 7842, false, &[]));
+        assert!(!host_allowed("192.0.2.5:0", 7842, false, &[]));
+        assert!(!host_allowed("192.0.2.5:70000", 7842, false, &[]));
+        assert!(host_allowed("box.home.arpa:80", 7842, false, &[]));
+        assert!(!host_allowed("evil.example.org", 7842, false, &[]), "DNS-rebinding names refused");
+        assert!(host_allowed("games.example.net", 7842, false, &["*.example.net".into()]));
+        assert!(!host_allowed("", 7842, false, &[]));
+        assert!(!host_allowed("a b", 7842, false, &[]));
+    }
+
+    fn hdrs(pairs: &[(&'static str, &str)]) -> HeaderMap {
+        let mut h = HeaderMap::new();
+        for (k, v) in pairs {
+            h.insert(*k, HeaderValue::from_str(v).unwrap());
+        }
+        h
+    }
+
+    #[test]
+    fn homepage_link_base_from_host_and_forwarded_headers() {
+        let fb = "http://127.0.0.1:7842";
+        let lan = |h: &HeaderMap| link_base(h, 7842, false, &["*.example.net".into()], fb);
+        // Plain Host header: http.
+        assert_eq!(lan(&hdrs(&[("host", "192.0.2.10:7842")])), "http://192.0.2.10:7842");
+        assert_eq!(lan(&hdrs(&[("host", "[2001:DB8::1]:7842")])), "http://[2001:db8::1]:7842");
+        // Behind a TLS reverse proxy.
+        let h = hdrs(&[("host", "192.0.2.10:7842"), ("x-forwarded-proto", "HTTPS"), ("x-forwarded-host", "games.example.net, 10.0.0.1")]);
+        assert_eq!(lan(&h), "https://games.example.net");
+        let h = hdrs(&[("host", "192.0.2.10:7842"), ("x-forwarded-proto", "https")]);
+        assert_eq!(lan(&h), "https://192.0.2.10:7842");
+        // Invalid proto is ignored (never reflected).
+        let h = hdrs(&[("host", "192.0.2.10:7842"), ("x-forwarded-proto", "javascript")]);
+        assert_eq!(lan(&h), "http://192.0.2.10:7842");
+        let h = hdrs(&[("host", "192.0.2.10:7842"), ("x-forwarded-proto", "https\"><script>")]);
+        assert_eq!(lan(&h), "http://192.0.2.10:7842");
+        // A forwarded host the Host guard would refuse falls back to Host.
+        let h = hdrs(&[("host", "192.0.2.10:7842"), ("x-forwarded-host", "evil.example.org")]);
+        assert_eq!(lan(&h), "http://192.0.2.10:7842");
+        // Non-numeric ports are refused; then the configured URL is used.
+        assert_eq!(lan(&hdrs(&[("host", "192.0.2.10:<b>")])), fb);
+        assert_eq!(lan(&hdrs(&[("host", "192.0.2.10:99999")])), fb);
+        assert_eq!(lan(&HeaderMap::new()), fb);
+        // Loopback bind: only loopback names (same rules as the guard).
+        let lo = |h: &HeaderMap| link_base(h, 7842, true, &[], fb);
+        assert_eq!(lo(&hdrs(&[("host", "LOCALHOST:7842")])), "http://localhost:7842");
+        assert_eq!(lo(&hdrs(&[("host", "localhost:7842"), ("x-forwarded-host", "192.0.2.10:7842")])), "http://localhost:7842");
+    }
+
+    fn block_on<F: std::future::Future>(f: F) -> F::Output {
+        tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap().block_on(f)
+    }
+
+    fn test_state() -> St {
+        Arc::new(AppState { db: Mutex::new(crate::db::test_db()), port: 7842, loopback: true, allowed_hosts: vec![], read_only: false })
+    }
+
+    #[test]
+    fn artwork_reset_unknown_game_is_404() {
+        let (_g, _root) = crate::util::test_env();
+        block_on(async {
+            let st = test_state();
+            let r = api_artwork_reset(State(st.clone()), Json(ArtResetB { id: "wine:nope.exe".into(), kind: None })).await;
+            assert_eq!(r.status(), StatusCode::NOT_FOUND);
+            let r = api_artwork_reset(State(st.clone()), Json(ArtResetB { id: "a/../b".into(), kind: None })).await;
+            assert_eq!(r.status(), StatusCode::BAD_REQUEST);
+            let r = api_artwork_url(State(st), Json(ArtUrlB { id: "wine:nope.exe".into(), kind: "cover".into(), url: "https://example.org/a.png".into() })).await;
+            assert_eq!(r.status(), StatusCode::NOT_FOUND);
+            // (The known-game path starts a background artwork refresh, so it isn't driven here.)
+        });
+    }
+
+    #[test]
+    fn homepage_links_follow_forwarded_proto() {
+        let (_g, _root) = crate::util::test_env();
+        block_on(async {
+            let h = hdrs(&[("host", "localhost:7842"), ("x-forwarded-proto", "https")]);
+            let r = api_homepage(State(test_state()), h).await;
+            assert_eq!(r.status(), StatusCode::OK);
+            let body = axum::body::to_bytes(r.into_body(), 1 << 20).await.unwrap();
+            let v: Value = serde_json::from_slice(&body).unwrap();
+            assert_eq!(v["links"]["stats"], json!("https://localhost:7842/#/stats"));
+            let r = api_homepage(State(test_state()), hdrs(&[("host", "localhost:7842"), ("x-forwarded-proto", "ftp")])).await;
+            let body = axum::body::to_bytes(r.into_body(), 1 << 20).await.unwrap();
+            let v: Value = serde_json::from_slice(&body).unwrap();
+            assert_eq!(v["url"], json!("http://localhost:7842/"));
+        });
     }
 }

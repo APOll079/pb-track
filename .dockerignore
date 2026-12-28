@@ -1,0 +1,12 @@
+# Build output and VCS
+target/
+.git/
+# Personal data: never send to the build context
+**/*baseline*.json
+*.db
+*.db-wal
+*.db-shm
+*.tar
+# Local compose volume directory and secrets
+pb-track/
+.env
