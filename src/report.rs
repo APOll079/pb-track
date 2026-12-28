@@ -41,6 +41,8 @@ pub struct Entry {
     pub has_art: bool,
     pub has_cover: bool,
     pub has_banner: bool,
+    /// Wordmark image URL; None when there is no real file (no monogram for logos).
+    pub logo: Option<String>,
     pub tags: Vec<String>,
     pub first_seen: i64,
 }
@@ -192,6 +194,7 @@ impl Model {
                 has_art: media::has_real(&g.key, Kind::Icon),
                 has_cover: media::has_real(&g.key, Kind::Cover),
                 has_banner: media::has_real(&g.key, Kind::Banner),
+                logo: media::real_url(&g.key, Kind::Logo),
                 tags: tags.remove(&g.key).unwrap_or_default(),
                 id: g.key.clone(),
                 name,
@@ -227,6 +230,7 @@ impl Model {
                 has_art: media::has_real(&id, Kind::Icon),
                 has_cover: media::has_real(&id, Kind::Cover),
                 has_banner: media::has_real(&id, Kind::Banner),
+                logo: media::real_url(&id, Kind::Logo),
                 tags: tags.remove(&id).unwrap_or_default(),
                 id,
                 name,
@@ -370,6 +374,7 @@ impl Model {
             "launcher": e.launcher, "launcher_label": launcher_label(&e.launcher), "runner": e.runner,
             "icon": e.icon, "banner": e.banner, "has_art": e.has_art,
             "cover": e.cover, "has_cover": e.has_cover, "tags": e.tags,
+            "logo": e.logo, "has_logo": e.logo.is_some(),
             "roblox_url": e.roblox_url, "secondary_url": e.secondary_url, "place_ids": e.place_ids,
             "raw_name": e.raw_name, "exe_path": e.exe_path, "merged_from": e.merged_from,
             "source": e.source,
@@ -846,7 +851,43 @@ impl Model {
         v["perf"] = self.game_perf(id);
         v["servers"] = json!(self.game_servers(id));
         v["track_servers"] = json!(self.track_servers.get(id).copied().unwrap_or(true));
+        v["env"] = self.game_env(id);
+        let backfill: i64 = self.sessions.iter().filter(|s| s.game == id && s.source == "backfill").map(|s| s.end - s.start).sum();
+        v["split"] = json!({
+            "tracked_secs": t.tracked, "baseline_secs": t.baseline,
+            "live_secs": t.tracked - backfill, "backfill_secs": backfill,
+        });
         Some(v)
+    }
+
+    /// What a game ran on: runtimes (Proton / Wine builds), GPU drivers and
+    /// kernels with how many sessions each, and the newest session's GPU.
+    pub fn game_env(&self, id: &str) -> Value {
+        let mut runtimes: BTreeMap<String, i64> = BTreeMap::new();
+        let mut drivers: BTreeMap<String, i64> = BTreeMap::new();
+        let mut kernels: BTreeMap<String, i64> = BTreeMap::new();
+        let mut gpu: Option<String> = None;
+        // Sessions are newest first.
+        for s in self.sessions.iter().filter(|s| s.game == id) {
+            let Some(e) = self.envs.get(&s.id) else { continue };
+            let add = |m: &mut BTreeMap<String, i64>, v: &Option<String>| {
+                if let Some(v) = v.as_deref().map(str::trim).filter(|v| !v.is_empty()) {
+                    *m.entry(v.to_string()).or_insert(0) += 1;
+                }
+            };
+            add(&mut runtimes, &e.runtime);
+            add(&mut drivers, &e.gpu_driver);
+            add(&mut kernels, &e.kernel);
+            if gpu.is_none() {
+                gpu = e.gpu_name.clone().filter(|g| !g.trim().is_empty());
+            }
+        }
+        let list = |m: BTreeMap<String, i64>| {
+            let mut v: Vec<(String, i64)> = m.into_iter().collect();
+            v.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+            v.into_iter().map(|(name, n)| json!({ "name": name, "sessions": n })).collect::<Vec<_>>()
+        };
+        json!({ "runtimes": list(runtimes), "drivers": list(drivers), "kernels": list(kernels), "gpu": gpu })
     }
 
     pub fn export_json(&self) -> Value {

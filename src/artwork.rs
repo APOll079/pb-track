@@ -5,9 +5,15 @@
 //! Order per image: a custom upload wins; then files already on disk (Steam's
 //! library cache, Lutris cover art / banners / icons, Heroic's image cache,
 //! Flatpak icons); then, only with `[artwork] remote = true`, server-side
-//! downloads (Roblox thumbnails, Steam store art, Heroic library URLs,
-//! SteamGridDB with a key). Every attempt is recorded in the `artwork` table;
+//! downloads (SteamGridDB with a key, Heroic library URLs, Steam store art,
+//! Roblox thumbnails). Every attempt is recorded in the `artwork` table;
 //! remote misses are retried after `retry_days` unless forced.
+//!
+//! HQ mode (`hq`) re-pulls slots that are missing, below their kind's
+//! resolution threshold, or not from SteamGridDB: the largest SteamGridDB
+//! image first (by Steam appid, else by name), else Steam's higher-resolution
+//! store art. A download only replaces a cached image when it is larger, and
+//! the replaced file is kept in `media/.replaced/` (see `media`).
 //!
 //! Parsers and local lookups are plain functions over text / directories so
 //! they can be tested without the network.
@@ -95,6 +101,7 @@ pub fn steam_local(roots: &[PathBuf], appid: u64, kind: Kind) -> Option<PathBuf>
             Kind::Cover => &["library_600x900_2x.jpg", "library_600x900.jpg"],
             Kind::Banner => &["library_hero.jpg", "header.jpg"],
             Kind::Icon => &["icon.jpg"],
+            Kind::Logo => &["logo.png"],
         };
         for n in flat {
             let p = lc.join(format!("{appid}_{n}"));
@@ -114,6 +121,7 @@ pub fn steam_local(roots: &[PathBuf], appid: u64, kind: Kind) -> Option<PathBuf>
                 Kind::Cover => &["library_600x900_2x.jpg", "library_600x900.jpg", "library_capsule.jpg"],
                 Kind::Banner => &["library_hero.jpg", "header.jpg"],
                 Kind::Icon => &[],
+                Kind::Logo => &["logo.png"],
             };
             for n in named {
                 let p = d.join(n);
@@ -152,6 +160,7 @@ pub fn lutris_local(env: &LocalEnv, slugs: &[String], kind: Kind) -> Option<Path
             Kind::Cover => env.lutris_cover.iter().flat_map(|d| ["jpg", "png"].map(|e| d.join(format!("{slug}.{e}")))).find(|p| nonempty(p)),
             Kind::Banner => env.lutris_banner.iter().flat_map(|d| ["jpg", "png"].map(|e| d.join(format!("{slug}.{e}")))).find(|p| nonempty(p)),
             Kind::Icon => env.lutris_icon.iter().map(|d| d.join(format!("lutris_{slug}.png"))).find(|p| nonempty(p)),
+            Kind::Logo => None,
         };
         if found.is_some() {
             return found;
@@ -168,6 +177,7 @@ pub struct HeroicGame {
     pub cover: Option<String>,
     pub banner: Option<String>,
     pub icon: Option<String>,
+    pub logo: Option<String>,
 }
 
 impl HeroicGame {
@@ -176,6 +186,7 @@ impl HeroicGame {
             Kind::Cover => self.cover.as_deref(),
             Kind::Banner => self.banner.as_deref(),
             Kind::Icon => self.icon.as_deref(),
+            Kind::Logo => self.logo.as_deref(),
         }
     }
 }
@@ -197,6 +208,7 @@ pub fn parse_heroic_library(text: &str) -> Vec<HeroicGame> {
                         cover: s("art_square"),
                         banner: s("art_background").or_else(|| s("art_cover")),
                         icon: s("art_icon"),
+                        logo: s("art_logo"),
                     });
                     return;
                 }
@@ -428,15 +440,6 @@ pub fn parse_sgdb_search(text: &str) -> Option<u64> {
     v["data"].as_array()?.first()?["id"].as_u64()
 }
 
-/// First image URL of a SteamGridDB grids / heroes / icons response.
-pub fn parse_sgdb_images(text: &str) -> Option<String> {
-    let v: Value = serde_json::from_str(text).ok()?;
-    if v["success"].as_bool() == Some(false) {
-        return None;
-    }
-    v["data"].as_array()?.iter().find_map(|i| i["url"].as_str().map(str::to_string))
-}
-
 /// Genres from `store.steampowered.com/api/appdetails?appids=X&filters=genres`.
 pub fn parse_steam_genres(text: &str, appid: u64) -> Vec<String> {
     let Ok(v) = serde_json::from_str::<Value>(text) else { return vec![] };
@@ -454,7 +457,115 @@ pub fn steam_cdn_urls(appid: u64, kind: Kind) -> Vec<String> {
     match kind {
         Kind::Cover => vec![format!("{STEAM_CDN}/{appid}/library_600x900.jpg")],
         Kind::Banner => vec![format!("{STEAM_CDN}/{appid}/library_hero.jpg"), format!("{STEAM_CDN}/{appid}/header.jpg")],
+        Kind::Logo => vec![format!("{STEAM_CDN}/{appid}/logo.png")],
         Kind::Icon => vec![],
+    }
+}
+
+/// Steam store art at the highest resolution Steam publishes (HQ without a
+/// SteamGridDB key): the 2x capsule (1200x1800), the hero (3840x1240), the logo.
+pub fn steam_cdn_hq_urls(appid: u64, kind: Kind) -> Vec<String> {
+    match kind {
+        Kind::Cover => vec![format!("{STEAM_CDN}/{appid}/library_600x900_2x.jpg"), format!("{STEAM_CDN}/{appid}/library_600x900.jpg")],
+        Kind::Banner => vec![format!("{STEAM_CDN}/{appid}/library_hero.jpg")],
+        Kind::Logo => vec![format!("{STEAM_CDN}/{appid}/logo.png")],
+        Kind::Icon => vec![],
+    }
+}
+
+/// Game id from SteamGridDB's `/games/steam/{appid}` (or `/games/id/{id}`).
+pub fn parse_sgdb_game(text: &str) -> Option<u64> {
+    let v: Value = serde_json::from_str(text).ok()?;
+    if v["success"].as_bool() == Some(false) {
+        return None;
+    }
+    v["data"]["id"].as_u64()
+}
+
+/// One image from a SteamGridDB grids / heroes / logos / icons list.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct SgdbImage {
+    pub url: String,
+    pub width: u32,
+    pub height: u32,
+    pub mime: String,
+    pub style: String,
+    pub nsfw: bool,
+    pub humor: bool,
+    pub epilepsy: bool,
+}
+
+/// Every usable image of a SteamGridDB image list, in the API's order.
+pub fn parse_sgdb_list(text: &str) -> Vec<SgdbImage> {
+    let Ok(v) = serde_json::from_str::<Value>(text) else { return vec![] };
+    if v["success"].as_bool() == Some(false) {
+        return vec![];
+    }
+    let n = |x: &Value| x.as_u64().unwrap_or(0).min(u32::MAX as u64) as u32;
+    let s = |x: &Value| x.as_str().unwrap_or("").to_string();
+    v["data"]
+        .as_array()
+        .map(|a| {
+            a.iter()
+                .filter_map(|i| {
+                    let url = i["url"].as_str()?.trim().to_string();
+                    url.starts_with("https://").then(|| SgdbImage {
+                        url,
+                        width: n(&i["width"]),
+                        height: n(&i["height"]),
+                        mime: s(&i["mime"]),
+                        style: s(&i["style"]),
+                        nsfw: i["nsfw"].as_bool().unwrap_or(false),
+                        humor: i["humor"].as_bool().unwrap_or(false),
+                        epilepsy: i["epilepsy"].as_bool().unwrap_or(false),
+                    })
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// The image to use for a slot: no NSFW / humor / epilepsy-flagged art, the
+/// right shape, then the largest (logos: PNG and official / white styles
+/// first). Ties keep the API's order (its own ranking).
+pub fn best_sgdb(list: &[SgdbImage], kind: Kind) -> Option<&SgdbImage> {
+    let shape_ok = |i: &SgdbImage| match kind {
+        Kind::Cover => i.height > i.width,
+        Kind::Banner => i.width > i.height,
+        Kind::Icon => i.width == i.height || i.width == 0,
+        Kind::Logo => true,
+    };
+    // (preference, area): logos rank PNG, then official / white styles, before size.
+    let score = |i: &SgdbImage| {
+        let pref = match kind {
+            Kind::Logo => (i.mime == "image/png" || i.url.ends_with(".png")) as u8 * 2 + matches!(i.style.as_str(), "official" | "white") as u8,
+            _ => 0,
+        };
+        (pref, i.width as u64 * i.height as u64)
+    };
+    let mut best: Option<&SgdbImage> = None;
+    for i in list.iter().filter(|i| !i.nsfw && !i.humor && !i.epilepsy && shape_ok(i)) {
+        if best.is_none_or(|b| score(i) > score(b)) {
+            best = Some(i);
+        }
+    }
+    best
+}
+
+/// SteamGridDB list URLs for one slot, tried in order.
+pub fn sgdb_urls(game: u64, kind: Kind) -> Vec<String> {
+    const SAFE: &str = "nsfw=false&humor=false&epilepsy=false&types=static";
+    match kind {
+        Kind::Cover => vec![
+            format!("{SGDB}/grids/game/{game}?dimensions=600x900,660x930&mimes=image/png,image/jpeg,image/webp&{SAFE}"),
+            format!("{SGDB}/grids/game/{game}?dimensions=342x482&mimes=image/png,image/jpeg,image/webp&{SAFE}"),
+        ],
+        Kind::Banner => vec![format!("{SGDB}/heroes/game/{game}?mimes=image/png,image/jpeg,image/webp&{SAFE}")],
+        Kind::Logo => vec![format!("{SGDB}/logos/game/{game}?mimes=image/png,image/webp&{SAFE}")],
+        Kind::Icon => vec![
+            format!("{SGDB}/icons/game/{game}?mimes=image/png&{SAFE}"),
+            format!("{SGDB}/grids/game/{game}?dimensions=512x512,1024x1024&mimes=image/png,image/jpeg&{SAFE}"),
+        ],
     }
 }
 
@@ -592,7 +703,94 @@ async fn get_text(client: &reqwest::Client, url: &str, auth: Option<&str>) -> Re
 pub struct RefreshReport {
     pub downloaded: usize,
     pub local: usize,
+    /// HQ downloads that were not larger than the cached image (kept as is).
+    pub kept: usize,
     pub failed: Vec<String>,
+}
+
+/// What a refresh should do.
+#[derive(Default, Debug, Clone, PartialEq)]
+pub struct RefreshOpts {
+    /// Re-pull images that are already cached (custom uploads never).
+    pub force: bool,
+    /// Prefer the highest-resolution remote art (SteamGridDB first).
+    pub hq: bool,
+    /// Only these slots (None = all).
+    pub kinds: Option<Vec<Kind>>,
+}
+
+impl RefreshOpts {
+    pub fn wants(&self, k: Kind) -> bool {
+        self.kinds.as_ref().is_none_or(|ks| ks.contains(&k))
+    }
+
+    /// Two queued requests folded into one that does what both asked for.
+    fn merge(self, o: RefreshOpts) -> RefreshOpts {
+        let kinds = match (self.kinds, o.kinds) {
+            (Some(mut a), Some(b)) => {
+                for k in b {
+                    if !a.contains(&k) {
+                        a.push(k);
+                    }
+                }
+                Some(a)
+            }
+            _ => None,
+        };
+        RefreshOpts { force: self.force || o.force, hq: self.hq || o.hq, kinds }
+    }
+}
+
+/// The state of one slot, as far as planning a refresh goes.
+#[derive(Default, Debug, Clone, Copy)]
+pub struct SlotState {
+    pub custom: bool,
+    pub has_file: bool,
+    pub low_res: bool,
+    pub from_sgdb: bool,
+    /// A remote attempt failed less than `retry_days` ago.
+    pub recent_miss: bool,
+}
+
+/// What to do with one slot.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SlotPlan {
+    /// Nothing (already fine, or not allowed).
+    Skip,
+    /// A custom upload: only make sure it's recorded.
+    Custom,
+    /// Local files only (remote downloads are off, not allowed, or retried later).
+    LocalOnly,
+    /// Local files, then the normal remote sources.
+    Normal,
+    /// The best remote art first (SteamGridDB, then Steam's 2x art), local files as a fallback.
+    Hq,
+}
+
+/// Decide what a refresh does with one slot. `remote` is `[artwork] remote`,
+/// `remote_ok` whether this game may be looked up remotely, `sgdb` whether a
+/// SteamGridDB key is set.
+pub fn plan_slot(o: &RefreshOpts, remote: bool, remote_ok: bool, sgdb: bool, s: &SlotState) -> SlotPlan {
+    if s.custom {
+        return SlotPlan::Custom;
+    }
+    let can_remote = remote && remote_ok;
+    if o.hq {
+        let improvable = !s.has_file || s.low_res || (sgdb && !s.from_sgdb);
+        return match (improvable, can_remote, s.has_file) {
+            (false, _, _) => SlotPlan::Skip,
+            (true, true, _) => SlotPlan::Hq,
+            (true, false, false) => SlotPlan::LocalOnly,
+            (true, false, true) => SlotPlan::Skip,
+        };
+    }
+    if s.has_file && !o.force {
+        return SlotPlan::Skip;
+    }
+    if !can_remote || (s.recent_miss && !o.force) {
+        return SlotPlan::LocalOnly;
+    }
+    SlotPlan::Normal
 }
 
 struct LastRun {
@@ -604,8 +802,9 @@ struct LastRun {
 
 static RUNNING: AtomicBool = AtomicBool::new(false);
 static LAST: Mutex<Option<LastRun>> = Mutex::new(None);
-/// A request that arrived while a refresh was running: (ids, None = all), force.
-static PENDING: Mutex<Option<(Option<HashSet<String>>, bool)>> = Mutex::new(None);
+/// A request that arrived while a refresh was running: (ids, None = all), options.
+type Pending = (Option<HashSet<String>>, RefreshOpts);
+static PENDING: Mutex<Option<Pending>> = Mutex::new(None);
 
 pub fn is_running() -> bool {
     RUNNING.load(Ordering::SeqCst)
@@ -613,12 +812,12 @@ pub fn is_running() -> bool {
 
 /// Run a refresh in the background; one that arrives while another runs is
 /// queued (and merged with any other queued request). Returns true when started or queued.
-pub fn spawn_refresh(cfg: Config, ids: Option<HashSet<String>>, force: bool) -> bool {
+pub fn spawn_refresh(cfg: Config, ids: Option<HashSet<String>>, opts: RefreshOpts) -> bool {
     if RUNNING.swap(true, Ordering::SeqCst) {
         let mut p = PENDING.lock().unwrap_or_else(|e| e.into_inner());
         *p = Some(match p.take() {
-            None => (ids, force),
-            Some((a, f)) => (
+            None => (ids, opts),
+            Some((a, o)) => (
                 match (a, ids) {
                     (Some(mut a), Some(b)) => {
                         a.extend(b);
@@ -626,15 +825,15 @@ pub fn spawn_refresh(cfg: Config, ids: Option<HashSet<String>>, force: bool) -> 
                     }
                     _ => None,
                 },
-                f || force,
+                o.merge(opts),
             ),
         });
         return true;
     }
     tokio::spawn(async move {
-        let (mut ids, mut force) = (ids, force);
+        let (mut ids, mut opts) = (ids, opts);
         loop {
-            match refresh(&cfg, ids.as_ref(), force).await {
+            match refresh(&cfg, ids.as_ref(), &opts).await {
                 Ok(r) => {
                     if r.downloaded + r.local > 0 {
                         eprintln!("pb-track: artwork: {} downloaded, {} from local files", r.downloaded, r.local);
@@ -645,9 +844,9 @@ pub fn spawn_refresh(cfg: Config, ids: Option<HashSet<String>>, force: bool) -> 
                 Err(e) => eprintln!("pb-track: artwork refresh failed: {e:#}"),
             }
             match PENDING.lock().unwrap_or_else(|e| e.into_inner()).take() {
-                Some((i, f)) => {
+                Some((i, o)) => {
                     ids = i;
-                    force = f;
+                    opts = o;
                 }
                 None => break,
             }
@@ -655,6 +854,17 @@ pub fn spawn_refresh(cfg: Config, ids: Option<HashSet<String>>, force: bool) -> 
         RUNNING.store(false, Ordering::SeqCst);
     });
     true
+}
+
+/// Why an HQ request can't do everything it asks for (shown in the dashboard).
+pub fn hq_note(cfg: &Config) -> Option<String> {
+    if !cfg.artwork.remote {
+        Some("Remote downloads are off ([artwork] remote = false): only local launcher files are used".into())
+    } else if cfg.steamgriddb_api_key.trim().is_empty() {
+        Some("No SteamGridDB key set: using Steam store art where available".into())
+    } else {
+        None
+    }
 }
 
 fn art(id: &str, kind: Kind, source: &str, file: Option<String>, origin: Option<String>, status: &str, error: Option<String>) -> ArtRow {
@@ -701,11 +911,58 @@ struct RemoteJob {
     kind: Kind,
     heroic_url: Option<String>,
     had_file: bool,
+    hq: bool,
+    /// HQ only: a local file to fall back to when nothing remote is found.
+    local: Option<LocalHit>,
+}
+
+/// May `bytes` replace the slot's current image in HQ mode? Only a larger one does.
+fn hq_better(id: &str, kind: Kind, bytes: &[u8]) -> bool {
+    let cur = media::find(id, kind).and_then(|(f, _)| media::file_dims(&f));
+    match (cur, media::image_dims(bytes)) {
+        (Some((cw, ch)), Some((w, h))) => (w as u64 * h as u64) > (cw as u64 * ch as u64),
+        (Some(_), None) => false,
+        (None, _) => true,
+    }
+}
+
+/// SteamGridDB game id: by Steam appid first, then by name.
+async fn sgdb_game(client: &reqwest::Client, auth: &str, c: &GameCtx) -> Result<Option<u64>> {
+    if let Some(appid) = c.steam_appid {
+        // An unknown appid is a 404: fall through to the name search.
+        if let Ok(t) = get_text(client, &format!("{SGDB}/games/steam/{appid}"), Some(auth)).await {
+            if let Some(g) = parse_sgdb_game(&t) {
+                return Ok(Some(g));
+            }
+        }
+    }
+    let t = get_text(client, &format!("{SGDB}/search/autocomplete/{}", media::urlencode(&c.name)), Some(auth)).await?;
+    Ok(parse_sgdb_search(&t))
+}
+
+/// The best SteamGridDB image URL for a slot (None: nothing suitable).
+async fn sgdb_pick(client: &reqwest::Client, auth: &str, game: u64, kind: Kind) -> Result<Option<String>> {
+    let mut last = None;
+    for url in sgdb_urls(game, kind) {
+        match get_text(client, &url, Some(auth)).await {
+            Ok(t) => {
+                if let Some(i) = best_sgdb(&parse_sgdb_list(&t), kind) {
+                    return Ok(Some(i.url.clone()));
+                }
+            }
+            Err(e) => last = Some(e),
+        }
+    }
+    match last {
+        Some(e) => Err(e),
+        None => Ok(None),
+    }
 }
 
 /// Fill missing artwork (all games, or `only`). `force` re-pulls images that
-/// are already cached (custom uploads are never replaced).
-pub async fn refresh(cfg: &Config, only: Option<&HashSet<String>>, force: bool) -> Result<RefreshReport> {
+/// are already cached; `hq` replaces missing / low-res / non-SteamGridDB
+/// images with larger ones. Custom uploads are never replaced.
+pub async fn refresh(cfg: &Config, only: Option<&HashSet<String>>, opts: &RefreshOpts) -> Result<RefreshReport> {
     let mut rep = RefreshReport::default();
     let env = LocalEnv::system();
     let (ctxs, rows) = {
@@ -716,20 +973,40 @@ pub async fn refresh(cfg: &Config, only: Option<&HashSet<String>>, force: bool) 
     let lib = load_heroic_library(&env);
     let t0 = now();
     let retry = cfg.artwork.retry_days.max(1) * 86_400;
+    let key = cfg.steamgriddb_api_key.trim().to_string();
     let mut records = Vec::new();
     let mut jobs: Vec<RemoteJob> = Vec::new();
     for (i, c) in ctxs.iter().enumerate() {
-        for kind in Kind::ALL {
+        for kind in Kind::ALL.into_iter().filter(|k| opts.wants(*k)) {
             let row = rows.get(&(c.id.clone(), kind.as_str().to_string()));
-            if let Some((f, _)) = media::find_custom(&c.id, kind) {
-                if row.is_none_or(|r| r.source != "custom" || r.file.as_deref() != Some(f.as_str())) {
-                    records.push(art(&c.id, kind, "custom", Some(f), row.and_then(|r| r.origin.clone()), "ok", None));
+            let custom = media::find_custom(&c.id, kind);
+            let has_file = media::find(&c.id, kind).is_some();
+            let st = SlotState {
+                custom: custom.is_some(),
+                has_file,
+                low_res: media::is_low_res(&c.id, kind),
+                from_sgdb: row.is_some_and(|r| r.source == "steamgriddb"),
+                recent_miss: row.is_some_and(|r| r.status != "ok" && t0 - r.fetched_at < retry && r.source != "custom"),
+            };
+            // Roblox has no SteamGridDB art: HQ there means "fill what's missing".
+            let o = if opts.hq && c.roblox.is_some() { RefreshOpts { hq: false, ..opts.clone() } } else { opts.clone() };
+            let plan = plan_slot(&o, cfg.artwork.remote, c.remote_ok, !key.is_empty(), &st);
+            match plan {
+                SlotPlan::Skip => continue,
+                SlotPlan::Custom => {
+                    let f = custom.map(|c| c.0);
+                    if row.is_none_or(|r| r.source != "custom" || r.file != f) {
+                        records.push(art(&c.id, kind, "custom", f, row.and_then(|r| r.origin.clone()), "ok", None));
+                    }
+                    continue;
                 }
-                continue;
-            }
-            let had_file = media::find(&c.id, kind).is_some();
-            if had_file && !force {
-                continue;
+                SlotPlan::Hq => {
+                    let heroic_url = heroic_match(&lib, c).and_then(|g| g.url(kind)).map(str::to_string);
+                    let local = if has_file { None } else { local_find(&env, &lib, c, kind) };
+                    jobs.push(RemoteJob { ctx: i, kind, heroic_url, had_file: has_file, hq: true, local });
+                    continue;
+                }
+                SlotPlan::LocalOnly | SlotPlan::Normal => {}
             }
             if let Some((source, path, url)) = local_find(&env, &lib, c, kind) {
                 match read_image(&path).and_then(|b| media::save_fetched(&c.id, kind, &b)) {
@@ -741,19 +1018,15 @@ pub async fn refresh(cfg: &Config, only: Option<&HashSet<String>>, force: bool) 
                     Err(e) => rep.failed.push(format!("{} {}: {e:#}", c.name, kind.as_str())),
                 }
             }
-            if !cfg.artwork.remote || !c.remote_ok {
-                if !had_file {
+            if plan == SlotPlan::LocalOnly {
+                if !has_file && !(cfg.artwork.remote && c.remote_ok) {
                     let why = if cfg.artwork.remote { "hidden or ignored" } else { "no local artwork (remote downloads are off)" };
                     records.push(art(&c.id, kind, "none", None, None, "missing", Some(why.into())));
                 }
                 continue;
             }
-            let recent_miss = row.is_some_and(|r| r.status != "ok" && t0 - r.fetched_at < retry && r.source != "custom");
-            if recent_miss && !force {
-                continue;
-            }
             let heroic_url = heroic_match(&lib, c).and_then(|g| g.url(kind)).map(str::to_string);
-            jobs.push(RemoteJob { ctx: i, kind, heroic_url, had_file });
+            jobs.push(RemoteJob { ctx: i, kind, heroic_url, had_file: has_file, hq: false, local: None });
         }
     }
     save_rows(&records)?;
@@ -856,9 +1129,10 @@ pub async fn refresh(cfg: &Config, only: Option<&HashSet<String>>, force: bool) 
             let map = match j.kind {
                 Kind::Icon => &icons,
                 Kind::Banner => &banners,
-                Kind::Cover => {
+                Kind::Cover | Kind::Logo => {
                     if !j.had_file {
-                        records.push(art(&c.id, j.kind, "none", None, None, "missing", Some("Roblox has no portrait art".into())));
+                        let why = if j.kind == Kind::Cover { "Roblox has no portrait art" } else { "Roblox has no logo art" };
+                        records.push(art(&c.id, j.kind, "none", None, None, "missing", Some(why.into())));
                     }
                     continue;
                 }
@@ -886,39 +1160,22 @@ pub async fn refresh(cfg: &Config, only: Option<&HashSet<String>>, force: bool) 
     save_rows(&records)?;
     records.clear();
 
-    // ---- everything else: Heroic URL, Steam store art, SteamGridDB ----
-    let key = cfg.steamgriddb_api_key.trim().to_string();
+    // ---- everything else: SteamGridDB, Heroic URL, Steam store art ----
     let auth = format!("Bearer {key}");
     let mut sgdb_ids: HashMap<usize, Option<u64>> = HashMap::new();
     for j in jobs.iter().filter(|j| ctxs[j.ctx].roblox.is_none()) {
         let c = &ctxs[j.ctx];
-        let mut cands: Vec<(&'static str, String)> = Vec::new();
-        if let Some(u) = &j.heroic_url {
-            cands.push(("heroic", u.clone()));
-        }
-        if let (Some(appid), true) = (c.steam_appid, cfg.artwork.steam_cdn) {
-            cands.extend(steam_cdn_urls(appid, j.kind).into_iter().map(|u| ("steam-cdn", u)));
-        }
         let mut last_err: Option<String> = None;
         let mut done = false;
-        for (src, url) in &cands {
-            match fetch_public_image(url, MAX_IMAGE, 20).await.and_then(|b| media::save_fetched(&c.id, j.kind, &b)) {
-                Ok(f) => {
-                    rep.downloaded += 1;
-                    records.push(art(&c.id, j.kind, src, Some(f), Some(url.clone()), "ok", None));
-                    done = true;
-                    break;
-                }
-                Err(e) => last_err = Some(format!("{src}: {e:#}")),
-            }
-        }
-        if !done && !key.is_empty() {
+        let mut tried = false;
+        // SteamGridDB first when a key is set (in HQ mode and for missing art alike).
+        if !key.is_empty() {
+            tried = true;
             let gid = match sgdb_ids.get(&j.ctx) {
                 Some(g) => *g,
                 None => {
-                    let r = get_text(&client, &format!("{SGDB}/search/autocomplete/{}", media::urlencode(&c.name)), Some(&auth)).await;
-                    let g = match r {
-                        Ok(t) => parse_sgdb_search(&t),
+                    let g = match sgdb_game(&client, &auth, c).await {
+                        Ok(g) => g,
                         Err(e) => {
                             last_err = Some(format!("steamgriddb: {e:#}"));
                             None
@@ -928,35 +1185,74 @@ pub async fn refresh(cfg: &Config, only: Option<&HashSet<String>>, force: bool) 
                     g
                 }
             };
-            if let Some(g) = gid {
-                let url = match j.kind {
-                    Kind::Icon => format!("{SGDB}/grids/game/{g}?dimensions=512x512,1024x1024&mimes=image/png,image/jpeg"),
-                    Kind::Cover => format!("{SGDB}/grids/game/{g}?dimensions=600x900&mimes=image/png,image/jpeg"),
-                    Kind::Banner => format!("{SGDB}/heroes/game/{g}?mimes=image/png,image/jpeg"),
-                };
-                match get_text(&client, &url, Some(&auth)).await.map(|t| parse_sgdb_images(&t)) {
-                    Ok(Some(img)) => match fetch_public_image(&img, MAX_IMAGE, 20).await.and_then(|b| media::save_fetched(&c.id, j.kind, &b)) {
-                        Ok(f) => {
-                            rep.downloaded += 1;
-                            records.push(art(&c.id, j.kind, "steamgriddb", Some(f), Some(img), "ok", None));
+            match gid {
+                Some(g) => match sgdb_pick(&client, &auth, g, j.kind).await {
+                    Ok(Some(img)) => match fetch_public_image(&img, MAX_IMAGE, 30).await {
+                        Ok(b) if j.hq && j.had_file && !hq_better(&c.id, j.kind, &b) => {
+                            rep.kept += 1;
                             done = true;
                         }
+                        Ok(b) => match media::save_fetched(&c.id, j.kind, &b) {
+                            Ok(f) => {
+                                rep.downloaded += 1;
+                                records.push(art(&c.id, j.kind, "steamgriddb", Some(f), Some(img), "ok", None));
+                                done = true;
+                            }
+                            Err(e) => last_err = Some(format!("steamgriddb: {e:#}")),
+                        },
                         Err(e) => last_err = Some(format!("steamgriddb: {e:#}")),
                     },
                     Ok(None) => last_err = last_err.or(Some("steamgriddb: no image".into())),
                     Err(e) => last_err = Some(format!("steamgriddb: {e:#}")),
-                }
-            } else if last_err.is_none() {
-                last_err = Some("steamgriddb: no match".into());
+                },
+                None => last_err = last_err.or(Some("steamgriddb: no match".into())),
             }
         }
         if !done {
-            let tried = !cands.is_empty() || !key.is_empty();
-            let (status, src) = if tried && last_err.as_deref().is_some_and(|e| !e.contains("404") && !e.contains("no ")) {
-                ("error", cands.first().map(|c| c.0).unwrap_or("steamgriddb"))
-            } else {
-                ("missing", if tried { cands.first().map(|c| c.0).unwrap_or("steamgriddb") } else { "none" })
-            };
+            let mut cands: Vec<(&'static str, String)> = Vec::new();
+            if let (Some(appid), true) = (c.steam_appid, cfg.artwork.steam_cdn) {
+                let urls = if j.hq { steam_cdn_hq_urls(appid, j.kind) } else { steam_cdn_urls(appid, j.kind) };
+                cands.extend(urls.into_iter().map(|u| ("steam-cdn", u)));
+            }
+            // Heroic's library art is store-sized: a fallback, and in HQ mode only for missing slots.
+            if let Some(u) = j.heroic_url.as_ref().filter(|_| !j.hq || !j.had_file) {
+                if j.hq {
+                    cands.push(("heroic", u.clone()));
+                } else {
+                    cands.insert(0, ("heroic", u.clone()));
+                }
+            }
+            tried |= !cands.is_empty();
+            for (src, url) in &cands {
+                match fetch_public_image(url, MAX_IMAGE, 20).await {
+                    Ok(b) if j.hq && j.had_file && !hq_better(&c.id, j.kind, &b) => {
+                        rep.kept += 1;
+                        done = true;
+                        break;
+                    }
+                    Ok(b) => match media::save_fetched(&c.id, j.kind, &b) {
+                        Ok(f) => {
+                            rep.downloaded += 1;
+                            records.push(art(&c.id, j.kind, src, Some(f), Some(url.clone()), "ok", None));
+                            done = true;
+                            break;
+                        }
+                        Err(e) => last_err = Some(format!("{src}: {e:#}")),
+                    },
+                    Err(e) => last_err = Some(format!("{src}: {e:#}")),
+                }
+            }
+        }
+        if !done {
+            if let Some((source, path, url)) = &j.local {
+                if let Ok(f) = read_image(path).and_then(|b| media::save_fetched(&c.id, j.kind, &b)) {
+                    rep.local += 1;
+                    records.push(art(&c.id, j.kind, source, Some(f), Some(url.clone().unwrap_or_else(|| tilde(path))), "ok", None));
+                    continue;
+                }
+            }
+            let src = if !key.is_empty() { "steamgriddb" } else if c.steam_appid.is_some() && cfg.artwork.steam_cdn { "steam-cdn" } else if j.heroic_url.is_some() { "heroic" } else { "none" };
+            let status = if tried && last_err.as_deref().is_some_and(|e| !e.contains("404") && !e.contains("no ")) { "error" } else { "missing" };
             if let Some(e) = &last_err {
                 rep.failed.push(format!("{} {}: {e}", c.name, j.kind.as_str()));
             }
@@ -979,7 +1275,7 @@ pub async fn refresh(cfg: &Config, only: Option<&HashSet<String>>, force: bool) 
                     .query_row("SELECT COUNT(*) FROM game_tags WHERE game_id = ?1 AND source = 'steam'", [&c.id], |r| r.get::<_, i64>(0))?
                     > 0;
                 let checked: i64 = db.meta_get(&format!("genres:{}", c.id))?.and_then(|v| v.parse().ok()).unwrap_or(0);
-                if (has && !force) || (!force && t0 - checked < retry) {
+                if (has && !opts.force) || (!opts.force && t0 - checked < retry) {
                     continue;
                 }
                 v.push((c.id.clone(), appid));
@@ -1011,14 +1307,20 @@ pub async fn refresh(cfg: &Config, only: Option<&HashSet<String>>, force: bool) 
 fn slot(id: &str, name: &str, kind: Kind, row: Option<&ArtRow>) -> Value {
     let custom = media::find_custom(id, kind).is_some();
     let real = media::has_real(id, kind);
+    let dims = if real { media::dims(id, kind) } else { None };
     json!({
-        "url": media::url_for(id, name, kind),
+        // Logos have no monogram: null when there is none.
+        "url": if kind == Kind::Logo { media::real_url(id, kind).map(Value::String).unwrap_or(Value::Null) } else { json!(media::url_for(id, name, kind)) },
         "real": real,
         "custom": custom,
         "source": if custom { Some("custom".to_string()) } else { row.map(|r| r.source.clone()) },
         "status": if real { Some("ok".to_string()) } else { row.map(|r| r.status.clone()) },
         "error": if real { None } else { row.and_then(|r| r.error.clone()) },
         "fetched_label": row.map(|r| crate::util::fmt_ago(r.fetched_at)),
+        "width": dims.map(|d| d.0),
+        "height": dims.map(|d| d.1),
+        "low_res": dims.is_some_and(|(w, h)| kind.low_res(w, h)),
+        "can_restore": media::can_restore(id, kind),
     })
 }
 
@@ -1048,22 +1350,46 @@ pub fn sources_of(rows: &HashMap<(String, String), ArtRow>, id: &str) -> Value {
     Value::Object(m)
 }
 
+/// `/api/manage` resolution hints: ({kind: [w, h] | null}, any present slot low-res).
+pub fn res_of(id: &str) -> (Value, bool) {
+    let mut m = serde_json::Map::new();
+    let mut low = false;
+    for k in Kind::ALL {
+        let d = media::dims(id, k);
+        low |= d.is_some_and(|(w, h)| k.low_res(w, h));
+        m.insert(k.as_str().into(), d.map(|(w, h)| json!([w, h])).unwrap_or(Value::Null));
+    }
+    (Value::Object(m), low)
+}
+
+/// `POST /api/artwork/restore`: the newest replaced copy goes back in place.
+pub fn restore(db: &Db, id: &str, kind: Kind) -> Result<Option<String>> {
+    let Some(f) = media::restore_replaced(id, kind)? else { return Ok(None) };
+    db.record_art(&art(id, kind, "restored", Some(f.clone()), None, "ok", None))?;
+    Ok(Some(f))
+}
+
 /// `GET /api/artwork/status`.
 pub fn status_view(cfg: &Config, ids: &[String]) -> Value {
     let c = media::cached_count();
+    // Logos are optional (most games have none locally): not counted as missing.
     let missing = ids
         .iter()
-        .filter(|id| Kind::ALL.iter().any(|k| !media::has_real(id, *k)))
+        .filter(|id| [Kind::Icon, Kind::Cover, Kind::Banner].iter().any(|k| !media::has_real(id, *k)))
         .count();
+    let low_res: usize = ids.iter().map(|id| Kind::ALL.iter().filter(|k| media::is_low_res(id, **k)).count()).sum();
     let last = LAST.lock().unwrap_or_else(|e| e.into_inner());
     json!({
         "running": is_running(),
         "last": last.as_ref().map(|l| json!({
             "at_label": crate::util::fmt_ago(l.at), "downloaded": l.downloaded, "local": l.local, "failed": l.failed,
         })),
-        "counts": { "icon": c[0], "cover": c[1], "banner": c[2] },
+        "counts": { "icon": c[0], "cover": c[1], "banner": c[2], "logo": c[3] },
         "missing": missing,
+        "low_res": low_res,
         "remote": cfg.artwork.remote,
+        // Whether a key is configured; never the key itself.
+        "sgdb": !cfg.steamgriddb_api_key.trim().is_empty(),
     })
 }
 
@@ -1153,14 +1479,146 @@ mod tests {
     fn remote_parsers() {
         assert_eq!(parse_sgdb_search(r#"{"success":true,"data":[{"id":4242,"name":"X"}]}"#), Some(4242));
         assert_eq!(parse_sgdb_search(r#"{"success":true,"data":[]}"#), None);
-        assert_eq!(parse_sgdb_images(r#"{"success":true,"data":[{"id":1,"url":"https://cdn.example.net/g.png"}]}"#).as_deref(), Some("https://cdn.example.net/g.png"));
-        assert_eq!(parse_sgdb_images(r#"{"success":false,"errors":["x"]}"#), None);
+        assert_eq!(parse_sgdb_list(r#"{"success":true,"data":[{"id":1,"url":"https://cdn.example.net/g.png"}]}"#)[0].url, "https://cdn.example.net/g.png");
+        assert!(parse_sgdb_list(r#"{"success":false,"errors":["x"]}"#).is_empty());
         let st = r#"{"10":{"success":true,"data":{"genres":[{"id":"1","description":"Action"},{"id":"37","description":"Free to Play"}]}}}"#;
         assert_eq!(parse_steam_genres(st, 10), vec!["Action", "Free to Play"]);
         assert!(parse_steam_genres(r#"{"10":{"success":false}}"#, 10).is_empty());
         assert!(parse_steam_genres("not json", 10).is_empty());
         assert_eq!(steam_cdn_urls(10, Kind::Banner).len(), 2);
         assert!(steam_cdn_urls(10, Kind::Cover)[0].ends_with("/10/library_600x900.jpg"));
+    }
+
+    #[test]
+    fn sgdb_parsing_and_best_pick() {
+        assert_eq!(parse_sgdb_game(r#"{"success":true,"data":{"id":5250,"name":"Some Game","verified":true}}"#), Some(5250));
+        assert_eq!(parse_sgdb_game(r#"{"success":false,"errors":["Game not found"]}"#), None);
+        let heroes = r#"{"success":true,"page":0,"total":4,"limit":50,"data":[
+            {"id":1,"score":5,"style":"alternate","width":1920,"height":620,"nsfw":false,"humor":false,"epilepsy":false,"mime":"image/png","url":"https://cdn.example.net/h1.png"},
+            {"id":2,"score":3,"style":"alternate","width":3840,"height":1240,"nsfw":true,"humor":false,"mime":"image/png","url":"https://cdn.example.net/nsfw.png"},
+            {"id":3,"score":2,"style":"blurred","width":3840,"height":1240,"nsfw":false,"humor":false,"epilepsy":false,"mime":"image/jpeg","url":"https://cdn.example.net/h3.jpg"},
+            {"id":4,"score":1,"style":"material","width":3840,"height":1240,"nsfw":false,"humor":true,"mime":"image/png","url":"https://cdn.example.net/funny.png"},
+            {"id":5,"width":4000,"height":1300,"url":"http://cdn.example.net/plain-http.png"}]}"#;
+        let list = parse_sgdb_list(heroes);
+        assert_eq!(list.len(), 4, "non-https URLs are dropped");
+        assert!(list[1].nsfw);
+        assert_eq!(best_sgdb(&list, Kind::Banner).unwrap().url, "https://cdn.example.net/h3.jpg");
+        // Portrait covers only for the cover slot.
+        let grids = r#"{"success":true,"data":[
+            {"width":920,"height":430,"url":"https://cdn.example.net/wide.png"},
+            {"width":600,"height":900,"url":"https://cdn.example.net/g600.png"},
+            {"width":660,"height":930,"url":"https://cdn.example.net/g660.png"},
+            {"width":600,"height":900,"url":"https://cdn.example.net/g600b.png"}]}"#;
+        assert_eq!(best_sgdb(&parse_sgdb_list(grids), Kind::Cover).unwrap().url, "https://cdn.example.net/g660.png");
+        // Equal size: the API's own order (score) wins.
+        let tie = r#"{"data":[{"width":600,"height":900,"url":"https://cdn.example.net/a.png"},{"width":600,"height":900,"url":"https://cdn.example.net/b.png"}]}"#;
+        assert_eq!(best_sgdb(&parse_sgdb_list(tie), Kind::Cover).unwrap().url, "https://cdn.example.net/a.png");
+        // Logos: PNG and official / white style before size.
+        let logos = r#"{"data":[
+            {"width":2000,"height":600,"mime":"image/webp","style":"official","url":"https://cdn.example.net/l.webp"},
+            {"width":1200,"height":400,"mime":"image/png","style":"black","url":"https://cdn.example.net/black.png"},
+            {"width":800,"height":300,"mime":"image/png","style":"official","url":"https://cdn.example.net/official.png"}]}"#;
+        assert_eq!(best_sgdb(&parse_sgdb_list(logos), Kind::Logo).unwrap().url, "https://cdn.example.net/official.png");
+        let icons = r#"{"data":[{"width":256,"height":256,"url":"https://cdn.example.net/i256.png"},{"width":1024,"height":1024,"url":"https://cdn.example.net/i1k.png"},{"width":32,"height":64,"url":"https://cdn.example.net/odd.png"}]}"#;
+        assert_eq!(best_sgdb(&parse_sgdb_list(icons), Kind::Icon).unwrap().url, "https://cdn.example.net/i1k.png");
+        assert!(best_sgdb(&parse_sgdb_list("not json"), Kind::Icon).is_none());
+        // Filters are sent to the API as well.
+        for k in Kind::ALL {
+            assert!(sgdb_urls(9, k).iter().all(|u| u.contains("nsfw=false&humor=false&epilepsy=false")));
+        }
+        assert!(sgdb_urls(9, Kind::Cover)[0].contains("/grids/game/9?dimensions=600x900"));
+        assert!(sgdb_urls(9, Kind::Cover)[1].contains("342x482"));
+        assert!(sgdb_urls(9, Kind::Banner)[0].contains("/heroes/game/9"));
+        assert!(sgdb_urls(9, Kind::Logo)[0].contains("/logos/game/9"));
+        assert!(sgdb_urls(9, Kind::Icon)[0].contains("/icons/game/9"));
+        assert!(steam_cdn_hq_urls(10, Kind::Cover)[0].ends_with("/10/library_600x900_2x.jpg"));
+        assert!(steam_cdn_hq_urls(10, Kind::Banner)[0].ends_with("/10/library_hero.jpg"));
+        assert!(steam_cdn_hq_urls(10, Kind::Logo)[0].ends_with("/10/logo.png"));
+        assert!(steam_cdn_hq_urls(10, Kind::Icon).is_empty());
+    }
+
+    #[test]
+    fn refresh_planning() {
+        let normal = RefreshOpts::default();
+        let force = RefreshOpts { force: true, ..Default::default() };
+        let hq = RefreshOpts { hq: true, ..Default::default() };
+        let missing = SlotState::default();
+        let cached = SlotState { has_file: true, ..Default::default() };
+        let low = SlotState { has_file: true, low_res: true, ..Default::default() };
+        let sgdb = SlotState { has_file: true, from_sgdb: true, ..Default::default() };
+        let custom = SlotState { custom: true, has_file: true, low_res: true, ..Default::default() };
+        // A custom upload is never replaced, whatever is asked.
+        for o in [&normal, &force, &hq] {
+            for remote in [true, false] {
+                assert_eq!(plan_slot(o, remote, true, true, &custom), SlotPlan::Custom);
+            }
+        }
+        // remote = false: no remote plan at all, not even in HQ mode.
+        for o in [&normal, &force, &hq] {
+            for s in [&missing, &cached, &low, &sgdb] {
+                let p = plan_slot(o, false, true, true, s);
+                assert!(matches!(p, SlotPlan::Skip | SlotPlan::LocalOnly), "{o:?} {s:?} -> {p:?}");
+            }
+        }
+        assert_eq!(plan_slot(&normal, true, true, false, &missing), SlotPlan::Normal);
+        assert_eq!(plan_slot(&normal, true, true, false, &cached), SlotPlan::Skip);
+        assert_eq!(plan_slot(&normal, true, false, false, &missing), SlotPlan::LocalOnly, "hidden / ignored games stay local");
+        // retry_days: a recent miss is only retried locally, unless forced or HQ.
+        let miss = SlotState { recent_miss: true, ..Default::default() };
+        assert_eq!(plan_slot(&normal, true, true, false, &miss), SlotPlan::LocalOnly);
+        assert_eq!(plan_slot(&force, true, true, false, &miss), SlotPlan::Normal);
+        assert_eq!(plan_slot(&hq, true, true, false, &miss), SlotPlan::Hq);
+        // HQ: missing, low-res, or (with a key) not from SteamGridDB.
+        assert_eq!(plan_slot(&hq, true, true, true, &low), SlotPlan::Hq);
+        assert_eq!(plan_slot(&hq, true, true, true, &cached), SlotPlan::Hq);
+        assert_eq!(plan_slot(&hq, true, true, false, &cached), SlotPlan::Skip, "no key: a sharp image stays");
+        assert_eq!(plan_slot(&hq, true, true, true, &sgdb), SlotPlan::Skip);
+        assert_eq!(plan_slot(&hq, false, true, true, &missing), SlotPlan::LocalOnly);
+        // Kinds filter and merging of queued requests.
+        let only_cover = RefreshOpts { kinds: Some(vec![Kind::Cover]), ..Default::default() };
+        assert!(only_cover.wants(Kind::Cover) && !only_cover.wants(Kind::Logo));
+        let m = only_cover.clone().merge(RefreshOpts { hq: true, kinds: Some(vec![Kind::Logo]), ..Default::default() });
+        assert!(m.hq && !m.force && m.wants(Kind::Cover) && m.wants(Kind::Logo) && !m.wants(Kind::Icon));
+        assert_eq!(only_cover.merge(RefreshOpts::default()).kinds, None);
+    }
+
+    #[test]
+    fn hq_only_replaces_with_larger() {
+        let (_g, _root) = crate::util::test_env();
+        let id = "wine:a.exe";
+        let big = crate::media::tests::png(1920, 620);
+        assert!(hq_better(id, Kind::Banner, &big), "empty slot");
+        media::save_fetched(id, Kind::Banner, &crate::media::tests::png(920, 430)).unwrap();
+        assert!(hq_better(id, Kind::Banner, &big));
+        assert!(!hq_better(id, Kind::Banner, &crate::media::tests::png(920, 430)));
+        assert!(!hq_better(id, Kind::Banner, &crate::media::tests::png(460, 215)));
+        assert!(!hq_better(id, Kind::Banner, JPG), "unreadable size never replaces");
+    }
+
+    #[test]
+    fn restore_records_source() {
+        let (_g, _root) = crate::util::test_env();
+        let db = crate::db::test_db();
+        let id = "wine:a.exe";
+        assert_eq!(restore(&db, id, Kind::Logo).unwrap(), None);
+        media::save_fetched(id, Kind::Logo, &crate::media::tests::png(200, 80)).unwrap();
+        media::save_fetched(id, Kind::Logo, &crate::media::tests::png(800, 300)).unwrap();
+        let v = game_view(&db, id, "A").unwrap();
+        assert_eq!(v["slots"]["logo"]["width"], json!(800));
+        assert_eq!(v["slots"]["logo"]["low_res"], json!(false));
+        assert_eq!(v["slots"]["logo"]["can_restore"], json!(true));
+        assert!(v["slots"]["cover"]["url"].as_str().unwrap().starts_with("/media/mono.svg"));
+        assert!(restore(&db, id, Kind::Logo).unwrap().is_some());
+        let v = game_view(&db, id, "A").unwrap();
+        assert_eq!(v["slots"]["logo"]["width"], json!(200));
+        assert_eq!(v["slots"]["logo"]["low_res"], json!(true));
+        assert_eq!(v["slots"]["logo"]["source"], json!("restored"));
+        let (res, low) = res_of(id);
+        assert_eq!(res["logo"], json!([200, 80]));
+        assert_eq!(res["icon"], Value::Null);
+        assert!(low);
+        let v = game_view(&db, "wine:none.exe", "N").unwrap();
+        assert_eq!(v["slots"]["logo"]["url"], Value::Null, "no monogram for logos");
     }
 
     #[test]

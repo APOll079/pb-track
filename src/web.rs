@@ -32,6 +32,7 @@ use crate::state::LiveState;
 
 const INDEX_HTML: &str = include_str!("../web/index.html");
 const APP_CSS: &str = include_str!("../web/app.css");
+const GAME_CSS: &str = include_str!("../web/game.css");
 const APP_JS: &str = include_str!("../web/app.js");
 
 struct AppState {
@@ -150,6 +151,7 @@ pub fn router(db: Db, cfg: &Config) -> Router {
     Router::new()
         .route("/", get(|| async { asset(INDEX_HTML, "text/html; charset=utf-8") }))
         .route("/app.css", get(|| async { asset(APP_CSS, "text/css; charset=utf-8") }))
+        .route("/game.css", get(|| async { asset(GAME_CSS, "text/css; charset=utf-8") }))
         .route("/app.js", get(|| async { asset(APP_JS, "text/javascript; charset=utf-8") }))
         .route("/api/live", get(api_live))
         .route("/api/live/fps", post(api_live_fps))
@@ -163,6 +165,7 @@ pub fn router(db: Db, cfg: &Config) -> Router {
         .route("/api/games/servers", post(api_game_servers))
         .route("/api/games/{id}", get(api_game))
         .route("/api/games/{id}/perf", get(api_game_perf))
+        .route("/api/games/{id}/links", post(api_game_links))
         .route("/api/settings", get(api_settings).post(api_settings_set).patch(api_settings_set))
         .route("/api/settings/status", get(api_settings_status))
         .route("/api/settings/export", get(api_settings_export))
@@ -186,6 +189,7 @@ pub fn router(db: Db, cfg: &Config) -> Router {
         .route("/api/artwork/refresh", post(api_artwork_refresh))
         .route("/api/artwork/url", post(api_artwork_url))
         .route("/api/artwork/reset", post(api_artwork_reset))
+        .route("/api/artwork/restore", post(api_artwork_restore))
         .route("/api/artwork/{id}", get(api_artwork))
         .route("/api/tags", get(|State(st): State<St>| async move { with_model(&st, crate::stats::tags) }))
         .route("/api/games/tags", post(api_games_tags))
@@ -454,12 +458,46 @@ async fn api_game(State(st): State<St>, Path(id): Path<String>) -> Response {
     let cfg = Config::load_or_create().unwrap_or_default();
     let db = st.db.lock().unwrap();
     match Model::load(&db, &cfg) {
-        Ok(m) => match m.game_detail(&id) {
-            Some(v) => Json(v).into_response(),
-            None => err(StatusCode::NOT_FOUND, "no such game"),
+        Ok(m) => match (m.game_detail(&id), m.entry(&id)) {
+            (Some(mut v), Some(e)) => {
+                if let Value::Object(extra) = crate::gamelinks::detail_json(&db, e) {
+                    for (k, x) in extra {
+                        v[k] = x;
+                    }
+                }
+                Json(v).into_response()
+            }
+            _ => err(StatusCode::NOT_FOUND, "no such game"),
         },
         Err(e) => err(StatusCode::INTERNAL_SERVER_ERROR, format!("{e:#}")),
     }
+}
+
+#[derive(Deserialize)]
+struct LinksB {
+    #[serde(default)]
+    links: Vec<crate::gamelinks::CustomLink>,
+}
+
+/// Replace a game's manual links (logged; undo from Manage → Recent operations).
+async fn api_game_links(State(st): State<St>, Path(id): Path<String>, Json(b): Json<LinksB>) -> Response {
+    if let Err(e) = game_id_ok(&id) {
+        return bad(e);
+    }
+    let links = match crate::gamelinks::validate(&b.links) {
+        Ok(l) => l,
+        Err(e) => return bad(e),
+    };
+    let cfg = Config::load_or_create().unwrap_or_default();
+    let db = st.db.lock().unwrap();
+    let name = match Model::load(&db, &cfg) {
+        Ok(m) => match m.entry(&id) {
+            Some(e) => e.name.clone(),
+            None => return err(StatusCode::NOT_FOUND, format!("no such game {id}")),
+        },
+        Err(e) => return err(StatusCode::INTERNAL_SERVER_ERROR, format!("{e:#}")),
+    };
+    ok_json(crate::ops::set_links(&db, &id, &name, &links).map(|op| json!({ "ok": true, "op_id": op, "links": links })))
 }
 
 #[derive(Deserialize)]
@@ -519,6 +557,7 @@ async fn api_manage(State(st): State<St>) -> Response {
         let t = m.totals();
         let row = |e: &crate::report::Entry| {
             let tt = t.get(&e.id).cloned().unwrap_or_default();
+            let res = crate::artwork::res_of(&e.id);
             json!({
                 "id": e.id, "name": e.name, "kind": e.kind, "launcher": e.launcher,
                 "launcher_label": launcher_label(&e.launcher), "runner": e.runner,
@@ -526,6 +565,8 @@ async fn api_manage(State(st): State<St>) -> Response {
                 "ignored": e.ignored, "hidden": e.hidden, "icon": e.icon, "has_art": e.has_art,
                 "cover": e.cover, "has_cover": e.has_cover, "banner": e.banner, "has_banner": e.has_banner, "tags": e.tags,
                 "art_sources": crate::artwork::sources_of(&art, &e.id),
+                "art_res": res.0, "art_low": res.1,
+                "logo": e.logo, "has_logo": e.logo.is_some(),
                 "flags": crate::ops::flags(&cfg, e, tt.total()),
                 "last_played_label": (tt.last_played > 0).then(|| crate::tz::when_label(m.tz, tt.last_played, m.now)),
                 "roblox_url": e.roblox_url, "secondary_url": e.secondary_url, "place_ids": e.place_ids,
@@ -540,7 +581,7 @@ async fn api_manage(State(st): State<St>) -> Response {
         let c = media::cached_count();
         Ok(json!({
             "apps": apps, "roblox": rbx,
-            "media": { "icon": c[0], "cover": c[1], "banner": c[2] },
+            "media": { "icon": c[0], "cover": c[1], "banner": c[2], "logo": c[3] },
             "rules": crate::ops::rules_json(&db, &m)?,
             "ops": crate::ops::ops_list(&db, m.tz, 20)?,
         }))
@@ -669,7 +710,7 @@ struct MediaQ {
 
 async fn api_upload(State(st): State<St>, Path(id): Path<String>, Query(q): Query<MediaQ>, body: Bytes) -> Response {
     let Some(kind) = q.kind.as_deref().and_then(Kind::parse) else {
-        return err(StatusCode::BAD_REQUEST, "kind must be icon, cover or banner");
+        return err(StatusCode::BAD_REQUEST, "kind must be icon, cover, banner or logo");
     };
     if id.contains('/') || id.contains("..") {
         return err(StatusCode::BAD_REQUEST, "bad id");
@@ -685,7 +726,7 @@ async fn api_upload(State(st): State<St>, Path(id): Path<String>, Query(q): Quer
 
 async fn api_media_refresh() -> Response {
     let cfg = Config::load_or_create().unwrap_or_default();
-    let started = crate::artwork::spawn_refresh(cfg, None, false);
+    let started = crate::artwork::spawn_refresh(cfg, None, Default::default());
     Json(json!({ "ok": true, "started": started })).into_response()
 }
 
@@ -948,7 +989,7 @@ fn ok_unit(r: Result<()>) -> Response {
 }
 
 fn kind_of(s: &str) -> Result<Kind> {
-    Kind::parse(s).context("kind must be icon, cover or banner")
+    Kind::parse(s).context("kind must be icon, cover, banner or logo")
 }
 
 /// The id must name a game in the library (no orphaned artwork files).
@@ -992,13 +1033,56 @@ struct ArtRefreshB {
     ids: Option<Vec<String>>,
     #[serde(default)]
     force: bool,
+    #[serde(default)]
+    hq: bool,
+    kinds: Option<Vec<String>>,
 }
 
 async fn api_artwork_refresh(body: Option<Json<ArtRefreshB>>) -> Response {
     let b = body.map(|Json(b)| b).unwrap_or_default();
+    let kinds = match b.kinds {
+        Some(ks) if !ks.is_empty() => match ks.iter().map(|k| kind_of(k)).collect::<Result<Vec<Kind>>>() {
+            Ok(v) => Some(v),
+            Err(e) => return bad(e),
+        },
+        _ => None,
+    };
+    if let Some(ids) = &b.ids {
+        if let Some(e) = ids.iter().find_map(|i| game_id_ok(i).err()) {
+            return bad(e);
+        }
+    }
     let cfg = Config::load_or_create().unwrap_or_default();
+    let note = if b.hq { crate::artwork::hq_note(&cfg) } else { None };
     let ids = b.ids.map(|v| v.into_iter().collect());
-    Json(json!({ "ok": true, "started": crate::artwork::spawn_refresh(cfg, ids, b.force) })).into_response()
+    let opts = crate::artwork::RefreshOpts { force: b.force, hq: b.hq, kinds };
+    Json(json!({ "ok": true, "started": crate::artwork::spawn_refresh(cfg, ids, opts), "note": note })).into_response()
+}
+
+#[derive(Deserialize)]
+struct ArtRestoreB {
+    id: String,
+    kind: String,
+}
+
+/// Put the previous automatic image of a slot back (the current one is kept as a backup).
+async fn api_artwork_restore(State(st): State<St>, Json(b): Json<ArtRestoreB>) -> Response {
+    if let Err(e) = game_id_ok(&b.id) {
+        return bad(e);
+    }
+    let kind = match kind_of(&b.kind) {
+        Ok(k) => k,
+        Err(e) => return bad(e),
+    };
+    if let Err(e) = known_game(&st, &b.id) {
+        return err(StatusCode::NOT_FOUND, format!("{e:#}"));
+    }
+    let db = st.db.lock().unwrap();
+    match crate::artwork::restore(&db, &b.id, kind) {
+        Ok(Some(_)) => Json(json!({ "ok": true, "url": media::url_for(&b.id, &b.id, kind) })).into_response(),
+        Ok(None) => err(StatusCode::NOT_FOUND, "no earlier image to restore"),
+        Err(e) => bad(e),
+    }
 }
 
 #[derive(Deserialize)]
@@ -1065,7 +1149,8 @@ async fn api_artwork_reset(State(st): State<St>, Json(b): Json<ArtResetB>) -> Re
             db.conn.execute("DELETE FROM artwork WHERE game_id = ?1 AND kind = ?2", rusqlite::params![b.id, k.as_str()])?;
         }
         let cfg = Config::load_or_create().unwrap_or_default();
-        crate::artwork::spawn_refresh(cfg, Some([b.id.clone()].into_iter().collect()), true);
+        let opts = crate::artwork::RefreshOpts { force: true, hq: false, kinds: Some(kinds.clone()) };
+        crate::artwork::spawn_refresh(cfg, Some([b.id.clone()].into_iter().collect()), opts);
         Ok(())
     })();
     ok_unit(r)
@@ -1464,6 +1549,75 @@ mod guard_tests {
             let r = api_artwork_url(State(st), Json(ArtUrlB { id: "wine:nope.exe".into(), kind: "cover".into(), url: "https://example.org/a.png".into() })).await;
             assert_eq!(r.status(), StatusCode::NOT_FOUND);
             // (The known-game path starts a background artwork refresh, so it isn't driven here.)
+        });
+    }
+
+    /// POST to a router served on a free loopback port; returns the status.
+    async fn post_status(app: Router, port: u16, listener: tokio::net::TcpListener, path: &str, body: Value) -> StatusCode {
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        let c = reqwest::Client::builder().no_proxy().build().unwrap();
+        let r = c.post(format!("http://127.0.0.1:{port}{path}")).header("X-PB-Track", "1").json(&body).send().await.unwrap();
+        StatusCode::from_u16(r.status().as_u16()).unwrap()
+    }
+
+    #[test]
+    fn read_only_server_refuses_new_writes() {
+        let (_g, _root) = crate::util::test_env();
+        block_on(async {
+            for (path, body) in [
+                ("/api/games/steam:620/links", json!({ "links": [{ "label": "Wiki", "url": "https://wiki.example.org" }] })),
+                ("/api/artwork/restore", json!({ "id": "steam:620", "kind": "cover" })),
+                ("/api/artwork/refresh", json!({ "hq": true, "kinds": ["logo"] })),
+            ] {
+                let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+                let port = listener.local_addr().unwrap().port();
+                let mut cfg = Config::default();
+                cfg.web.port = port;
+                cfg.sync.mode = "receive".into();
+                let app = router(crate::db::test_db(), &cfg);
+                let st = post_status(app, port, listener, path, body).await;
+                assert_eq!(st, StatusCode::FORBIDDEN, "{path}");
+            }
+        });
+    }
+
+    #[test]
+    fn links_and_restore_endpoints() {
+        let (_g, _root) = crate::util::test_env();
+        block_on(async {
+            let st = test_state();
+            let bad_link = LinksB { links: vec![crate::gamelinks::CustomLink { label: "x".into(), url: "javascript:alert(1)".into() }] };
+            let r = api_game_links(State(st.clone()), Path("wine:nope.exe".into()), Json(bad_link)).await;
+            assert_eq!(r.status(), StatusCode::BAD_REQUEST);
+            let r = api_game_links(State(st.clone()), Path("wine:nope.exe".into()), Json(LinksB { links: vec![] })).await;
+            assert_eq!(r.status(), StatusCode::NOT_FOUND);
+            {
+                let db = st.db.lock().unwrap();
+                db.upsert_game("wine:a.exe", "a.exe", "wine", "/g/a.exe", "wine", None, 1).unwrap();
+            }
+            let good = LinksB { links: vec![crate::gamelinks::CustomLink { label: "Wiki".into(), url: "https://wiki.example.org".into() }] };
+            let r = api_game_links(State(st.clone()), Path("wine:a.exe".into()), Json(good)).await;
+            assert_eq!(r.status(), StatusCode::OK);
+            let r = api_game(State(st.clone()), Path("wine:a.exe".into())).await;
+            let v: Value = serde_json::from_slice(&axum::body::to_bytes(r.into_body(), 1 << 20).await.unwrap()).unwrap();
+            assert_eq!(v["links_custom"][0]["url"], json!("https://wiki.example.org"));
+            assert_eq!(v["links"][0]["kind"], json!("custom"));
+            assert!(v["store"].is_object() && v["env"]["runtimes"].is_array());
+            assert_eq!(v["split"]["tracked_secs"], json!(0));
+            assert_eq!(v["has_logo"], json!(false));
+            assert_eq!(v["logo"], Value::Null);
+            let r = api_artwork_restore(State(st.clone()), Json(ArtRestoreB { id: "wine:a.exe".into(), kind: "cover".into() })).await;
+            assert_eq!(r.status(), StatusCode::NOT_FOUND, "nothing to restore");
+            let r = api_artwork_restore(State(st.clone()), Json(ArtRestoreB { id: "wine:a.exe".into(), kind: "poster".into() })).await;
+            assert_eq!(r.status(), StatusCode::BAD_REQUEST);
+            media::save_fetched("wine:a.exe", Kind::Cover, b"\x89PNG\r\n\x1a\n1").unwrap();
+            media::save_fetched("wine:a.exe", Kind::Cover, b"\x89PNG\r\n\x1a\n2").unwrap();
+            let r = api_artwork_restore(State(st.clone()), Json(ArtRestoreB { id: "wine:a.exe".into(), kind: "cover".into() })).await;
+            assert_eq!(r.status(), StatusCode::OK);
+            let (f, _) = media::find("wine:a.exe", Kind::Cover).unwrap();
+            assert_eq!(std::fs::read(media::media_dir().join(f)).unwrap(), b"\x89PNG\r\n\x1a\n1");
         });
     }
 

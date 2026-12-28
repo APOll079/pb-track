@@ -125,6 +125,12 @@ pub fn steam_app_by_id(appid: u64) -> Option<SteamApp> {
     steam_apps().into_iter().find(|a| a.appid == appid)
 }
 
+/// An installed Steam app by its store name (case-insensitive).
+pub fn steam_app_by_name(name: &str) -> Option<SteamApp> {
+    let n = name.trim();
+    (!n.is_empty()).then(|| steam_apps().into_iter().find(|a| a.name.trim().eq_ignore_ascii_case(n))).flatten()
+}
+
 // ------------------------------------------------------------------ Epic
 
 #[derive(Debug, Clone, Default)]

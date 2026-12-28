@@ -38,6 +38,8 @@ const CAPTURABLE: &[(&str, &str)] = &[
     ("app_merge", "into_key"),
     ("game_hidden", "game_id"),
     ("game_tags", "game_id"),
+    // Only `links:<game id>` keys (checked in `restore`).
+    ("meta", "k"),
 ];
 const SESSION_TABLES: &[&str] = &["telemetry", "session_perf", "session_env", "session_meta", "mc_content", "mango_slices"];
 const SNAPSHOTS_KEPT: usize = 10;
@@ -126,6 +128,17 @@ fn restore(db: &Db, rows: &Value) -> Result<()> {
         if !r["cols"].as_array().is_some_and(|cs| cs.iter().all(|c| c.as_str().is_some_and(ident_ok))) {
             bail!("undo data has bad column names");
         }
+        if t == "meta" {
+            let links_key = |v: &Value| v.as_str().is_some_and(|k| k.starts_with(LINKS_PREFIX));
+            let vals_ok = r["vals"].as_array().is_some_and(|vs| vs.iter().all(links_key));
+            let k_col = r["cols"].as_array().and_then(|cs| cs.iter().position(|c| c == "k"));
+            let rows_ok = r["data"].as_array().is_none_or(|rows| {
+                rows.iter().all(|row| k_col.is_some_and(|i| row.get(i).is_some_and(links_key)))
+            });
+            if !vals_ok || !rows_ok {
+                bail!("undo data touches settings it must not");
+            }
+        }
     }
     for r in list {
         let vals = r["vals"].as_array().cloned().unwrap_or_default();
@@ -194,6 +207,8 @@ enum Step {
     Reassign(String, String),
     MergeSessions(String, Vec<String>),
     RuleHit(i64, i64),
+    /// meta key, new value (None deletes).
+    SetMeta(String, Option<String>),
 }
 
 /// What an operation will do, before it does it.
@@ -286,6 +301,12 @@ fn execute(db: &Db, plan: &Plan, action: &str, summary: &str) -> Result<Option<i
             Step::RuleHit(id, n) => {
                 db.conn.execute("UPDATE rules SET hits = hits + ?2, applied_at = ?3 WHERE id = ?1", params![id, n, now()])?;
             }
+            Step::SetMeta(k, v) => match v {
+                Some(v) => db.meta_set(k, v)?,
+                None => {
+                    db.conn.execute("DELETE FROM meta WHERE k = ?1", [k])?;
+                }
+            },
             Step::Ignore(_) | Step::Unignore(_) => {}
         }
     }
@@ -358,6 +379,28 @@ pub fn ops_list(db: &Db, tz: chrono_tz::Tz, limit: usize) -> Result<Vec<Value>> 
     Ok(rows.collect::<std::result::Result<_, _>>()?)
 }
 
+// ------------------------------------------------------------ game links
+
+/// `meta` key prefix of a game's manual links.
+pub const LINKS_PREFIX: &str = "links:";
+
+/// Replace a game's manual links (empty list removes them), logged so it can
+/// be undone. Returns the op id (None when nothing changed).
+pub fn set_links(db: &Db, id: &str, name: &str, links: &[crate::gamelinks::CustomLink]) -> Result<Option<i64>> {
+    let k = format!("{LINKS_PREFIX}{id}");
+    let new = (!links.is_empty()).then(|| serde_json::to_string(links)).transpose()?;
+    if db.meta_get(&k)? == new {
+        return Ok(None);
+    }
+    let plan = Plan {
+        sels: vec![sel("meta", "k", vec![json!(k)])],
+        steps: vec![Step::SetMeta(k.clone(), new)],
+        ..Default::default()
+    };
+    let summary = if links.is_empty() { format!("remove links of {name}") } else { format!("set {} link(s) on {name}", links.len()) };
+    execute(db, &plan, "links", &summary)
+}
+
 // ------------------------------------------------------------ bulk game actions
 
 #[derive(Deserialize, Default)]
@@ -369,6 +412,9 @@ pub struct BulkReq {
     pub tag: Option<String>,
     #[serde(default)]
     pub preview: bool,
+    /// `art`: re-pull in HQ (SteamGridDB first) instead of a plain re-pull.
+    #[serde(default)]
+    pub hq: bool,
 }
 
 pub fn clean_tag(t: &str) -> Result<String> {
@@ -522,7 +568,11 @@ pub fn bulk(db: &Db, cfg: &Config, req: &BulkReq) -> Result<Value> {
         return Ok(plan.preview());
     }
     if !plan.art.is_empty() {
-        crate::artwork::spawn_refresh(cfg.clone(), Some(plan.art.iter().cloned().collect()), true);
+        crate::artwork::spawn_refresh(
+            cfg.clone(),
+            Some(plan.art.iter().cloned().collect()),
+            crate::artwork::RefreshOpts { force: true, hq: req.hq, kinds: None },
+        );
     }
     let summary = format!("{} {} game(s){}", req.action, plan.games.len(), into.map(|i| format!(" into {}", i.name)).unwrap_or_default());
     let op = execute(db, &plan, &format!("bulk:{}", req.action), &summary)?;
@@ -1182,6 +1232,7 @@ mod tests {
             into,
             tag: tag.map(str::to_string),
             preview: false,
+            hq: false,
         };
 
         let r = bulk(&db, &cfg, &req("merge", vec!["wine:beta.exe".into()], Some("wine:alpha.exe".into()), None)).unwrap();

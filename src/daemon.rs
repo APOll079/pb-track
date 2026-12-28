@@ -421,7 +421,7 @@ impl Daemon {
         if now - self.last_media >= MEDIA_EVERY {
             self.last_media = now;
             if self.cfg.ui.auto_fetch_art {
-                crate::artwork::spawn_refresh(self.cfg.clone(), None, false);
+                crate::artwork::spawn_refresh(self.cfg.clone(), None, Default::default());
             }
         }
         // Fast polling must not mean constant state-file writes.
@@ -1110,7 +1110,7 @@ impl Daemon {
                     eprintln!("pb-track: place {place_id} is \"{name}\"");
                     // New game: fetch its artwork soon.
                     if self.cfg.ui.auto_fetch_art {
-                        crate::artwork::spawn_refresh(self.cfg.clone(), None, false);
+                        crate::artwork::spawn_refresh(self.cfg.clone(), None, Default::default());
                     }
                 }
                 self.write_state(true);

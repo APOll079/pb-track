@@ -827,21 +827,11 @@ async function viewGame(id) {
   const g = await swr(`/api/games/${encodeURIComponent(id)}`);
   gameData = g;
   const ins = g.insights;
-  const links = [];
-  if (g.roblox_url) links.push(ext(g.roblox_url));
-  if (g.secondary_url) links.push(ext(g.secondary_url, 'Archived original'));
   const stat = (k, v, s = '', cls = '') => `<div class="kpi ${cls}"><div class="k">${k}</div><div class="v">${v}</div>${s ? `<div class="s">${s}</div>` : ''}</div>`;
   const sess = g.session_list;
   const nStats = M('avg_fps') ? 8 : 7;
   const isRbx = platformOf(g) === 'roblox';
-  return `<a class="back" href="#/library" onclick="if(history.length>1){history.back();return false}">${icon('back')}Back</a>
-    <section class="dhero"><div class="bg" style="background-image:url('${esc(g.banner)}')"></div>
-      <div class="dhero-in"><div class="who">${img(g.icon, 'ic', g.name, mono(g.name))}<div style="min-width:0">
-        <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">${pill(g.launcher, g.runner)}${g.place_ids?.length ? g.place_ids.map((p) => `<span class="tag">place ${p}</span>`).join('') : ''}${g.raw_name ? `<span class="tag">${esc(g.raw_name)}</span>` : ''}</div>
-        <h1>${esc(g.name)}</h1>
-        ${g.kind !== 'rollup' ? `<div class="gtags">${tagChips(g.id, g.tags)}</div>` : ''}
-        <div class="links">${links.join('')}${XUI() && platformOf(g) !== g.launcher && platformOf(g) ? `<a class="link-ext" href="#/platform/${platformOf(g)}">${esc(LNAME[platformOf(g)] || platformOf(g))} overview ${icon('chev-r')}</a>` : ''}</div></div></div>
-        ${img(g.banner, 'wide', '', mono(g.name, true))}</div></section>
+  return `<div class="gpage">${gameHeroHTML(g)}
     <div class="stat-row" style="${balCols(nStats)}">
       ${stat('Total playtime', hrsSplit(g.total_secs), g.baseline_secs ? `${hrs(g.baseline_secs)} baseline` : '')}
       ${stat('Tracked', hrsSplit(g.tracked_secs), isRbx ? 'live + Sober logs' : 'recorded live')}
@@ -852,6 +842,7 @@ async function viewGame(id) {
       ${stat('First played', esc(g.first_played_label || '—'), '', 'kpi-date')}
       ${stat('Last played', esc(g.last_played_label || '—'), '', 'kpi-date')}
     </div>
+    ${gameDetailsHTML(g)}
     ${XUI() ? gameGraphHTML(g) : ''}
     ${gamePerfHTML(g.perf)}
     ${gameServersHTML(g)}
@@ -864,8 +855,234 @@ async function viewGame(id) {
     ${g.kind !== 'rollup' ? `<div class="section" id="art-sec">${artPanelHTML(g, artCache.get(g.id))}</div>` : ''}
     <div class="section"><div class="section-head"><h2>Sessions</h2><div class="sh-r"><span class="hint">${sess.length} session${sess.length === 1 ? '' : 's'}</span>${sess.length ? selModeBtn() : ''}</div></div>
       ${sess.length ? sessionGroups(sess) : '<div class="card empty"><b>No timestamped sessions</b>Only historical baseline time so far (from before tracking began).</div>'}</div>
-    <div class="bulkbar" id="sess-bar"></div>`;
+    <div class="bulkbar" id="sess-bar"></div></div>`;
 }
+
+// Game page: storefront hero and detail sections ---------------------------
+/** Schemes a game link may use; anything else (javascript:, data:, file:) is dropped. */
+const LINK_OK = /^(https?:\/\/|steam:\/\/|heroic:\/\/|lutris:|roblox:\/\/|com\.epicgames\.launcher:\/\/)\S+$/i;
+const isWebUrl = (u) => /^https?:\/\//i.test(u);
+/** Web pages open in a new tab; launcher schemes (steam://, heroic://, lutris:, roblox://) stay plain links. */
+const linkAttrs = (u) => `href="${esc(u)}" rel="noopener noreferrer"${isWebUrl(u) ? ' target="_blank"' : ''}`;
+function linkWhere(u) {
+  if (isWebUrl(u)) { try { return new URL(u).host.replace(/^www\./, ''); } catch { return ''; } }
+  const s = u.split(':')[0].toLowerCase();
+  return { steam: 'Steam client', heroic: 'Heroic', lutris: 'Lutris', roblox: 'Roblox app', 'com.epicgames.launcher': 'Epic Games Launcher' }[s] || s;
+}
+
+/** The game's links: the server's list when it has one, else the older single URLs. */
+function gameLinks(g) {
+  if (Array.isArray(g.links)) return { supported: true, list: g.links.filter((l) => l && typeof l.url === 'string' && LINK_OK.test(l.url.trim())) };
+  const list = [];
+  if (g.roblox_url) list.push({ kind: 'web', label: 'Open on Roblox', url: g.roblox_url });
+  if (g.secondary_url) list.push({ kind: 'web', label: 'Archived original', url: g.secondary_url });
+  return { supported: false, list: list.filter((l) => LINK_OK.test(l.url)) };
+}
+
+const isMonoUrl = (u) => !u || String(u).includes('/media/mono.svg');
+/** Whether a real (not monogram) image exists for a slot. */
+function hasRealArt(g, k) {
+  const url = localUrl(g[k]);
+  if (!url) return false;
+  const flag = g[`has_${k}`];
+  return flag === undefined ? !isMonoUrl(url) : !!flag && !isMonoUrl(url);
+}
+
+function gameHeroHTML(g) {
+  const banner = hasRealArt(g, 'banner') ? localUrl(g.banner) : null;
+  const cover = hasRealArt(g, 'cover') ? localUrl(g.cover) : null;
+  const iconUrl = localUrl(g.icon);
+  // No real banner: a blurred cover or icon stands in, else a flat surface.
+  const fb = !banner && (cover || (iconUrl && !isMonoUrl(iconUrl) ? iconUrl : null));
+  const mode = banner ? 'art' : fb ? 'soft' : 'flat';
+  const art = banner ? `<img class="gh-img" src="${esc(banner)}" alt="" decoding="async" fetchpriority="high">`
+    : fb ? `<img class="gh-img gh-blur" src="${esc(fb)}" alt="" decoding="async">` : '';
+  const media = cover ? `<img class="gh-cover" src="${esc(cover)}" alt="" decoding="async" data-fb="${esc(mono(g.name))}">`
+    : img(g.icon, 'gh-icon', '', mono(g.name));
+  const logo = g.has_logo && localUrl(g.logo);
+  const title = logo
+    ? `<h1 class="gh-title has-logo" id="g-title"><img class="gh-logo" src="${esc(logo)}" alt="${esc(g.name)}" decoding="async"><span class="vh" aria-hidden="true">${esc(g.name)}</span></h1>`
+    : `<h1 class="gh-title" id="g-title">${esc(g.name)}</h1>`;
+  const exe = g.exe_path ? String(g.exe_path).split(/[\\/]/).pop() : '';
+  const meta = [
+    pill(g.launcher),
+    g.runner ? `<span class="gh-b" data-tip="Runner">${esc(g.runner)}</span>` : '',
+    exe ? `<span class="gh-b mono" title="${esc(g.exe_path)}">${esc(exe)}</span>` : '',
+    g.place_ids?.length ? `<span class="gh-b">${g.place_ids.length === 1 ? `Place ${esc(g.place_ids[0])}` : plural(g.place_ids.length, 'place')}</span>` : '',
+  ].join('');
+  const tags = (g.tags || []).slice(0, 6);
+  const { list } = gameLinks(g);
+  const primary = list.find((l) => l.primary) || list.find((l) => l.kind === 'play');
+  const others = list.filter((l) => l !== primary).slice(0, 3);
+  const plat = platformOf(g);
+  const acts = [
+    primary ? `<a class="btn primary gh-play" ${linkAttrs(primary.url)}>${icon('play')}${esc(primary.label || 'Play')}</a>` : '',
+    ...others.map((l) => `<a class="btn gh-q" ${linkAttrs(l.url)}>${esc(l.label || linkWhere(l.url))}${isWebUrl(l.url) ? icon('ext') : ''}</a>`),
+    g.kind !== 'rollup' ? `<button type="button" class="btn gh-q" data-w data-goart>Edit artwork</button>` : '',
+    XUI() && plat && plat !== g.launcher ? `<a class="btn gh-q" href="#/platform/${esc(plat)}">${esc(LNAME[plat] || plat)} overview</a>` : '',
+  ].join('');
+  return `<section class="ghero ${mode}" aria-labelledby="g-title">
+    <div class="gh-art" aria-hidden="true">${art}</div>
+    <a class="gh-back" href="#/library" onclick="if(history.length>1){history.back();return false}">${icon('back')}Back</a>
+    <div class="gh-body">
+      <div class="gh-media">${media}</div>
+      <div class="gh-main">
+        <div class="gh-meta">${meta}</div>
+        ${title}
+        ${tags.length ? `<div class="gh-tags">${tags.map((t) => `<span>${esc(t)}</span>`).join('')}</div>` : ''}
+        ${acts ? `<div class="gh-acts">${acts}</div>` : ''}
+      </div>
+    </div>
+  </section>`;
+}
+
+/** "About", "Runs on", "Playtime" and "Links" under the stats. */
+function gameDetailsHTML(g) {
+  const about = gameAboutHTML(g), runs = gameRunsHTML(g), play = gamePlaytimeHTML(g), links = gameLinksHTML(g);
+  return `<div class="gdetail section"><div class="gd-main">${about}${runs}</div><div class="gd-side">${play}${links}</div></div>`;
+}
+
+const gdRow = (k, v) => (v ? `<div class="gd-row"><dt>${k}</dt><dd>${v}</dd></div>` : '');
+
+function gameAboutHTML(g) {
+  const st = g.store || {};
+  const ids = joinS(
+    st.steam_appid != null ? `Steam app ${esc(st.steam_appid)}` : null,
+    st.epic_app ? `Epic ${esc(st.epic_app)}` : null,
+    st.heroic_app && st.heroic_app !== st.epic_app ? `Heroic ${esc(st.heroic_app)}` : null,
+    st.lutris_slug ? `Lutris ${esc(st.lutris_slug)}` : null,
+  );
+  const played = g.first_played_label
+    ? (g.last_played_label && g.last_played_label !== g.first_played_label ? `${esc(g.first_played_label)} – ${esc(g.last_played_label)}` : esc(g.first_played_label))
+    : (g.baseline_secs ? 'Baseline only (before tracking)' : '');
+  const tags = g.kind === 'rollup' ? (g.tags || []).map((t) => `<span class="tchip">${esc(t)}</span>`).join('') : tagChips(g.id, g.tags);
+  const rows = [
+    gdRow('Genres and tags', tags || '<span class="faint">None</span>'),
+    gdRow('Launcher', joinS(esc(LNAME[g.launcher] || g.launcher_label || g.launcher || ''), g.runner ? esc(g.runner) : null)),
+    gdRow('Executable', g.exe_path ? `<code class="gd-path">${esc(g.exe_path)}</code>` : ''),
+    gdRow('Detected as', g.raw_name && g.raw_name !== g.name ? esc(g.raw_name) : ''),
+    gdRow(g.place_ids?.length > 1 ? 'Places' : 'Place', g.place_ids?.length ? g.place_ids.map(esc).join(', ') : (st.roblox_place != null ? esc(st.roblox_place) : '')),
+    gdRow('Store IDs', ids),
+    gdRow('Played', played),
+    gdRow('Merged from', (g.merged_from || []).length ? g.merged_from.map(esc).join(', ') : ''),
+  ].join('');
+  return `<section class="gd-sec"><h2>About</h2><div class="card gd-card"><dl class="gd-dl">${rows}</dl></div></section>`;
+}
+
+/** Runtimes, drivers and kernels the game ran on, with session counts. */
+function gameRunsHTML(g) {
+  let env = g.env;
+  if (!env && g.perf?.env_groups?.length) {
+    // Older server: count what the performance groups know.
+    const tally = (k) => { const m = new Map(); g.perf.env_groups.forEach((e) => { if (e[k]) m.set(e[k], (m.get(e[k]) || 0) + (e.sessions || 0)); }); return [...m].map(([name, sessions]) => ({ name, sessions })).sort((a, b) => b.sessions - a.sessions); };
+    env = { runtimes: tally('runtime'), drivers: tally('driver'), kernels: [], gpu: null };
+  }
+  if (!env) return '';
+  const list = (xs) => (xs || []).filter((x) => x && x.name);
+  const groups = [['Runtime', list(env.runtimes)], ['GPU driver', list(env.drivers)], ['Kernel', list(env.kernels)]].filter(([, xs]) => xs.length);
+  if (!groups.length && !env.gpu) return '';
+  const max = Math.max(1, ...groups.flatMap(([, xs]) => xs.map((x) => x.sessions || 0)));
+  const body = groups.map(([k, xs]) => `<div class="gd-row"><dt>${k}</dt><dd><ul class="gd-env">${xs.slice(0, 5).map((x) => `<li><span class="n">${esc(x.name)}</span><span class="bar" aria-hidden="true"><i style="width:${Math.max(3, ((x.sessions || 0) / max) * 100)}%"></i></span><span class="c">${plural(x.sessions || 0, 'session')}</span></li>`).join('')}</ul></dd></div>`).join('')
+    + gdRow('GPU', env.gpu ? esc(env.gpu) : '');
+  return `<section class="gd-sec"><h2>Runs on</h2><div class="card gd-card"><dl class="gd-dl">${body}</dl></div></section>`;
+}
+
+/** Tracked (live / rebuilt from logs) vs historical baseline, as one bar. */
+function gamePlaytimeHTML(g) {
+  const sp = g.split || { tracked_secs: g.tracked_secs || 0, baseline_secs: g.baseline_secs || 0, live_secs: null, backfill_secs: null };
+  const tracked = sp.tracked_secs || 0, base = sp.baseline_secs || 0;
+  const total = tracked + base;
+  const hasParts = sp.live_secs != null && sp.backfill_secs != null && (sp.live_secs + sp.backfill_secs) > 0;
+  const parts = (hasParts
+    ? [['live', 'Recorded live', sp.live_secs], ['logs', platformOf(g) === 'roblox' ? 'Rebuilt from Sober logs' : 'Rebuilt from logs', sp.backfill_secs]]
+    : [['live', 'Tracked', tracked]]).concat([['base', 'Baseline (before tracking)', base]]).filter(([, , s]) => s > 0);
+  const pc = (s) => (total ? (s / total) * 100 : 0);
+  const body = total
+    ? `<div class="gd-total"><b>${hrsSplit(total)}</b><span class="faint">in total</span></div>
+      <div class="gd-split" role="img" aria-label="${esc(parts.map(([, l, s]) => `${l} ${hrs(s)}`).join(', '))}">${parts.map(([k, , s]) => `<i class="p-${k}" style="width:${pc(s)}%"></i>`).join('')}</div>
+      <ul class="gd-legend">${parts.map(([k, l, s]) => `<li><i class="p-${k}" aria-hidden="true"></i><span>${esc(l)}</span><b>${esc(hrs(s))}</b><span class="faint">${pct0(pc(s))}</span></li>`).join('')}</ul>`
+    : '<p class="faint gd-none">No playtime yet.</p>';
+  return `<section class="gd-sec"><h2>Playtime</h2><div class="card gd-card">${body}</div></section>`;
+}
+
+function gameLinksHTML(g) {
+  const { supported, list } = gameLinks(g);
+  if (!list.length && (!supported || RO())) return '';
+  const edit = supported && g.kind !== 'rollup' ? `<button type="button" class="btn sm ghost" data-w data-editlinks="${esc(g.id)}">${list.length ? 'Edit' : 'Add links'}</button>` : '';
+  const body = list.length
+    ? `<ul class="gd-links">${list.map((l) => `<li><a ${linkAttrs(l.url)}><span class="l">${esc(l.label || linkWhere(l.url))}</span><span class="u">${esc(linkWhere(l.url))}${l.kind === 'custom' ? ' · added by you' : ''}</span>${isWebUrl(l.url) ? icon('ext') : ''}</a></li>`).join('')}</ul>`
+    : '<p class="faint gd-none">No links yet. Add a wiki, mod page or launcher shortcut.</p>';
+  return `<section class="gd-sec" id="g-links"><div class="gd-h"><h2>Links</h2>${edit}</div><div class="card gd-card">${body}</div></section>`;
+}
+
+const linkRowHTML = (l = {}) => `<div class="lk-row"><input class="field" data-lk="label" maxlength="40" placeholder="Label" value="${esc(l.label || '')}" aria-label="Link label">
+  <input class="field" data-lk="url" maxlength="500" placeholder="https://… or steam://…" value="${esc(l.url || '')}" aria-label="Link address" autocomplete="off" spellcheck="false">
+  <button type="button" class="btn icon sm ghost" data-lk-del aria-label="Remove this link">${icon('trash')}</button></div>`;
+
+async function editLinks(id) {
+  const g = gameData && gameData.id === id ? gameData : null;
+  const cur = (g?.links_custom || []).filter((l) => l && l.url);
+  const rows = (box) => $$('.lk-row', box).map((r) => ({ label: $('[data-lk="label"]', r).value.trim(), url: $('[data-lk="url"]', r).value.trim() })).filter((l) => l.label || l.url);
+  const links = await modal({
+    title: `Links for ${g?.name || id}`, ok: 'Save', wide: true,
+    body: `<p class="faint">Your links show first. Launcher and store links pb-track finds itself stay as they are. Allowed: https, http, steam, heroic, lutris, roblox and Epic launcher links. Up to 8.</p>
+      <div id="lk-rows">${(cur.length ? cur : [{}]).map(linkRowHTML).join('')}</div>
+      <button type="button" class="btn sm" id="lk-add">Add another</button><div class="aerr" id="lk-err" role="alert"></div>`,
+    onOpen: (box) => {
+      box.addEventListener('click', (e) => {
+        if (e.target.closest('#lk-add')) {
+          const wrap = $('#lk-rows', box);
+          if ($$('.lk-row', box).length >= 8) { $('#lk-err', box).textContent = 'Up to 8 links.'; return; }
+          wrap.insertAdjacentHTML('beforeend', linkRowHTML());
+          $$('.lk-row [data-lk="label"]', box).pop().focus();
+        }
+        const d = e.target.closest('[data-lk-del]');
+        if (d) { const r = d.closest('.lk-row'); if ($$('.lk-row', box).length > 1) r.remove(); else $$('input', r).forEach((x) => { x.value = ''; }); }
+      });
+    },
+    validate: (box) => {
+      $$('[aria-invalid]', box).forEach((x) => x.removeAttribute('aria-invalid'));
+      let bad = null;
+      $$('.lk-row', box).forEach((r) => {
+        const u = $('[data-lk="url"]', r), l = $('[data-lk="label"]', r);
+        if (!u.value.trim() && !l.value.trim()) return;
+        if (!LINK_OK.test(u.value.trim())) { u.setAttribute('aria-invalid', 'true'); bad = bad || u; }
+      });
+      $('#lk-err', box).textContent = bad ? 'Check the highlighted address: it must start with https://, http://, steam://, heroic://, lutris:, roblox:// or com.epicgames.launcher://.' : '';
+      bad?.focus();
+      return !bad;
+    },
+    collect: (box) => rows(box).map((l) => ({ label: (l.label || linkWhere(l.url)).slice(0, 40), url: l.url })),
+  });
+  if (!links) return;
+  try {
+    const r = await post(`/api/games/${encodeURIComponent(id)}/links`, { links });
+    // op_id is null when nothing changed: nothing to undo.
+    if (r.op_id == null) toast('Links unchanged');
+    else toastUndo(links.length ? `Saved ${plural(links.length, 'link')}` : 'Links removed', r.op_id);
+    afterMutation();
+  } catch (e) { toast(e.status === 404 ? 'Links need a newer pb-track server.' : e.message, true); }
+}
+
+document.addEventListener('click', (e) => {
+  const l = e.target.closest('[data-editlinks]');
+  if (l) { e.preventDefault(); editLinks(l.dataset.editlinks); return; }
+  if (e.target.closest('[data-goart]')) {
+    const sec = $('#art-sec');
+    if (!sec) return;
+    sec.scrollIntoView({ behavior: matchMedia('(prefers-reduced-motion: reduce)').matches ? 'auto' : 'smooth', block: 'start' });
+    const h = $('h2', sec);
+    if (h) { h.tabIndex = -1; h.focus({ preventScroll: true }); }
+  }
+});
+
+// A hero image that fails to load leaves a flat header; a broken logo falls back to the name.
+document.addEventListener('error', (e) => {
+  const el = e.target;
+  if (el.tagName !== 'IMG') return;
+  if (el.classList.contains('gh-img')) { const h = el.closest('.ghero'); h?.classList.remove('art', 'soft'); h?.classList.add('flat'); el.remove(); }
+  else if (el.classList.contains('gh-logo')) { const h = el.closest('.gh-title'); if (h) { h.classList.remove('has-logo'); h.textContent = el.alt; } }
+}, true);
 afterRender.game = (id) => {
   if (gameData && gameData.kind !== 'rollup') loadArtPanel(gameData);
   drawSessBar();
@@ -1533,9 +1750,12 @@ function bindPerfHover(box) {
 }
 
 // ---------- artwork panel & tags (game page, Manage) ----------
-const ART_KINDS = [['icon', 'Icon', 'square'], ['cover', 'Cover', 'portrait 2:3'], ['banner', 'Banner', '16:9']];
-const ART_LABEL = { icon: 'Icon', cover: 'Cover', banner: 'Banner' };
-const ART_SRC = { custom: 'Custom', 'steam-local': 'Steam (local)', lutris: 'Lutris', heroic: 'Heroic', flatpak: 'Flatpak', 'steam-cdn': 'Steam store', roblox: 'Roblox', steamgriddb: 'SteamGridDB', none: 'None' };
+const ART_KINDS = [['banner', 'Banner', 'wide hero, ideally 1920×620 or larger'], ['icon', 'Icon', 'square'], ['cover', 'Cover', 'portrait 2:3'], ['logo', 'Logo', 'transparent PNG']];
+const ART_LABEL = { icon: 'Icon', cover: 'Cover', banner: 'Banner', logo: 'Logo' };
+/** Below these widths an image counts as low-res (same thresholds as the server). */
+const ART_MIN_W = { icon: 256, cover: 600, banner: 1600, logo: 400 };
+const resText = (r) => (Array.isArray(r) && r[0] ? `${r[0]}×${r[1]}` : null);
+const ART_SRC = { custom: 'Custom', 'steam-local': 'Steam (local)', lutris: 'Lutris', heroic: 'Heroic', flatpak: 'Flatpak', 'steam-cdn': 'Steam store', roblox: 'Roblox', steamgriddb: 'SteamGridDB', restored: 'Restored', none: 'None' };
 const artCache = new Map();
 /** Only pb-track's own images are ever shown: anything not served from this origin is dropped. */
 const localUrl = (u) => (typeof u === 'string' && u.startsWith('/') && !u.startsWith('//') ? u : null);
@@ -1543,23 +1763,35 @@ const localUrl = (u) => (typeof u === 'string' && u.startsWith('/') && !u.starts
 function artSlotHTML(g, kind, label, ratio, s) {
   const url = localUrl(s ? s.url : g[kind]);
   const st = s?.status;
-  const badge = s ? `${s.source ? `<span class="tag">${esc(ART_SRC[s.source] || s.source)}</span>` : ''}${st ? `<span class="badge ${st === 'ok' ? 'ok' : 'warn'}">${esc(st)}</span>` : ''}${s.custom && s.source !== 'custom' ? '<span class="badge">custom</span>' : ''}` : '';
+  const real = s ? s.real !== false : !isMonoUrl(url);
+  const res = real && s?.width ? `${s.width}×${s.height}` : null;
+  const low = real && (s?.low_res ?? (s?.width ? s.width < ART_MIN_W[kind] : false));
+  const src = s?.source && s.source !== 'none' ? `<span class="tag">${esc(ART_SRC[s.source] || s.source)}</span>` : '';
+  const badge = s ? `${src}${res ? `<span class="ares${low ? ' low' : ''}">${res}</span>` : ''}${low ? `<span class="badge warn" data-tip="${tipEsc(`Under ${ART_MIN_W[kind]} px wide. Re-pull HQ looks for a sharper one.`)}">low-res</span>` : ''}${st && st !== 'ok' ? `<span class="badge warn">${esc(st)}</span>` : ''}${s.custom && s.source !== 'custom' ? '<span class="badge">custom</span>' : ''}` : '';
   const id = esc(g.id);
-  return `<div class="aslot k-${kind}"><div class="aprev">${url ? img(url, '', `${label} of ${g.name}`, mono(g.name, kind === 'banner')) : '<span class="faint">No image</span>'}</div>
-    <div class="ameta"><div class="arow"><b>${label}</b><span class="faint">${ratio}</span></div><div class="arow">${badge}</div>
-      ${s?.error ? `<div class="aerr">${esc(s.error)}</div>` : ''}${s?.fetched_label ? `<div class="faint">checked ${esc(s.fetched_label)}</div>` : ''}${s && s.real === false && !s.error ? '<div class="faint">monogram placeholder</div>' : ''}
+  const alt = kind === 'logo' ? `Logo of ${g.name}` : `${label} of ${g.name}`;
+  const prev = url && (real || kind !== 'logo') ? img(url, '', alt, mono(g.name, kind === 'banner')) : '<span class="faint">No image</span>';
+  return `<div class="aslot k-${kind}"><div class="aprev">${prev}</div>
+    <div class="ameta"><div class="arow"><b>${label}</b><span class="faint">${ratio}</span></div>${badge ? `<div class="arow">${badge}</div>` : ''}
+      ${s?.error ? `<div class="aerr">${esc(s.error)}</div>` : ''}${s?.fetched_label ? `<div class="faint">checked ${esc(s.fetched_label)}</div>` : ''}${s && s.real === false && !s.error && kind !== 'logo' ? '<div class="faint">monogram placeholder</div>' : ''}
       <div class="abtns" data-w>
-        <button type="button" class="btn sm" data-upload="${id}" data-kind="${kind}">${icon('upload')}Upload</button>
-        <button type="button" class="btn sm" data-arturl="${id}" data-kind="${kind}">${icon('link')}Use URL</button>
-        ${s?.custom ? `<button type="button" class="btn sm" data-artreset="${id}" data-kind="${kind}">${icon('undo')}Reset to auto</button>` : ''}
-        <button type="button" class="btn sm ghost" data-artpull="${id}" data-tip="Look for this image again, now">${icon('refresh')}Re-pull</button>
+        <button type="button" class="btn sm" data-upload="${id}" data-kind="${kind}">Upload</button>
+        <button type="button" class="btn sm" data-arturl="${id}" data-kind="${kind}">Use URL</button>
+        ${s && !s.custom ? `<button type="button" class="btn sm" data-arthq="${id}" data-kind="${kind}" data-tip="Look for a high-resolution ${ART_LABEL[kind].toLowerCase()} (SteamGridDB when a key is set). The current one is kept as a backup.">Re-pull HQ</button>` : ''}
+        ${s?.can_restore ? `<button type="button" class="btn sm ghost" data-artrestore="${id}" data-kind="${kind}" data-tip="Put back the image this one replaced">Restore previous</button>` : ''}
+        ${s?.custom ? `<button type="button" class="btn sm ghost" data-artreset="${id}" data-kind="${kind}">Reset to auto</button>` : ''}
       </div></div></div>`;
 }
 
 function artPanelHTML(g, a) {
   const slots = a?.slots || {};
-  return `<div class="section-head"><h2>Artwork</h2><span class="hint">${a ? 'Cached locally · served by pb-track only' : (a === null ? 'Artwork details need a newer pb-track server' : 'Loading…')}</span></div>
-    <div class="card art-panel">${ART_KINDS.map(([k, l, r]) => artSlotHTML(g, k, l, r, slots[k])).join('')}</div>`;
+  // An older server has no logo slot: leave it out rather than offer a dead upload.
+  const kinds = ART_KINDS.filter(([k]) => k !== 'logo' || slots.logo || (a === undefined && 'logo' in g));
+  const hint = a ? 'Cached locally, served by pb-track only' : (a === null ? 'Artwork details need a newer pb-track server' : 'Loading…');
+  return `<div class="section-head"><h2>Artwork</h2><div class="sh-r"><span class="hint">${hint}</span>
+      <button type="button" class="btn sm ghost" data-w data-artpull="${esc(g.id)}" data-tip="Look for missing images again, now">${icon('refresh')}Re-pull</button>
+      ${a ? `<button type="button" class="btn sm" data-w data-arthq="${esc(g.id)}" data-tip="Replace low-res or store art with high-resolution versions. Custom uploads are kept; replaced images can be restored.">Re-pull HQ art</button>` : ''}</div></div>
+    <div class="card art-panel gart">${kinds.map(([k, l, r]) => artSlotHTML(g, k, l, r, slots[k])).join('')}</div>`;
 }
 
 async function loadArtPanel(g) {
@@ -1569,19 +1801,66 @@ async function loadArtPanel(g) {
   if (el && gameData?.id === g.id) el.innerHTML = artPanelHTML(g, a);
 }
 
+/** After "Re-pull HQ": the server only swaps in a strictly larger image, so the slot may stay
+ *  as it is. Look again after ~4 s and ~10 s; redraw on a change, else say so once. */
+function hqRecheck(id, kind) {
+  const sig = (a) => JSON.stringify(Object.entries(a?.slots || {}).filter(([k]) => !kind || k === kind).map(([k, s]) => [k, s?.url, s?.width, s?.height, s?.source]));
+  let before = sig(artCache.get(id));
+  let changed = false;
+  [4000, 10000].forEach((ms, i) => setTimeout(async () => {
+    if (gameData?.id !== id || !$('#art-sec')) return;
+    await loadArtPanel(gameData);
+    const now = sig(artCache.get(id));
+    if (now !== before) {
+      before = now;
+      if (!$('.modal-wrap')) { swrCache.clear(); render({ soft: true }); }
+      if (!changed) toast(`Sharper ${kind ? ART_LABEL[kind].toLowerCase() : 'artwork'} found`);
+      changed = true;
+      return;
+    }
+    if (i === 1 && !changed) toast(`Already the best available ${kind ? ART_LABEL[kind].toLowerCase() : 'artwork'}`);
+  }, ms));
+}
+
 /** After a background re-pull, look again a couple of times. */
 function artRecheck(id) {
-  [3500, 9000].forEach((ms) => setTimeout(() => { if (gameData?.id === id && $('#art-sec')) loadArtPanel(gameData); }, ms));
+  let before = JSON.stringify(artCache.get(id)?.slots || null);
+  [3500, 9000, 20000].forEach((ms) => setTimeout(async () => {
+    if (gameData?.id !== id || !$('#art-sec')) return;
+    await loadArtPanel(gameData);
+    // New images arrived: redraw the page so the hero shows them too.
+    const now = JSON.stringify(artCache.get(id)?.slots || null);
+    if (now !== before && !$('.modal-wrap') && gameData?.id === id) { before = now; swrCache.clear(); render({ soft: true }); }
+  }, ms));
 }
 
 document.addEventListener('click', async (e) => {
   const u = e.target.closest('[data-arturl]');
   const r = e.target.closest('[data-artreset]');
   const p = e.target.closest('[data-artpull]');
-  const b = u || r || p;
+  const hq = e.target.closest('[data-arthq]');
+  const rs = e.target.closest('[data-artrestore]');
+  const b = u || r || p || hq || rs;
   if (!b || b.disabled) return;
-  const id = b.dataset.arturl || b.dataset.artreset || b.dataset.artpull;
+  const id = b.dataset.arturl || b.dataset.artreset || b.dataset.artpull || b.dataset.arthq || b.dataset.artrestore;
   const kind = b.dataset.kind || null;
+  if (hq || rs) {
+    b.disabled = true;
+    try {
+      if (hq) {
+        const res = await post('/api/artwork/refresh', { ids: [id], force: true, hq: true, kinds: kind ? [kind] : null });
+        toast(res.started === false ? 'A refresh is already running' : (res.note || `Looking for a high-resolution ${kind ? ART_LABEL[kind].toLowerCase() : 'set of artwork'} in the background…`), false, res.note ? 6000 : 3200);
+        if (res.started !== false) hqRecheck(id, kind);
+      } else {
+        await post('/api/artwork/restore', { id, kind });
+        toast(`Previous ${ART_LABEL[kind].toLowerCase()} restored`);
+        artCache.delete(id);
+        afterMutation();
+      }
+    } catch (err) { toast(err.status === 404 ? (rs ? 'No previous image to restore' : 'This needs a newer pb-track server.') : err.message, true); }
+    b.disabled = false;
+    return;
+  }
   if (u) {
     // The server downloads it: the browser never loads the address itself.
     const url = await modal({
@@ -1649,8 +1928,8 @@ let mgLast = null;
 let mgVerify = null; // last DB verify result
 let impFile = null; // bundle picked for import
 let impResult = null; // dry run / apply result
-const MG_FILTERS = [['all', 'All'], ['zero', 'Zero-hour'], ['short', 'Under 5 min'], ['helper', 'Helpers'], ['no_art', 'No artwork'], ['hidden', 'Hidden'], ['ignored', 'Ignored'], ['merged', 'Merged']];
-const BULK_LABEL = { ignore: 'Ignore', unignore: 'Unignore', hide: 'Hide', unhide: 'Unhide', merge: 'Merge', art: 'Re-pull artwork', tag: 'Add tag', untag: 'Remove tag' };
+const MG_FILTERS = [['all', 'All'], ['zero', 'Zero-hour'], ['short', 'Under 5 min'], ['helper', 'Helpers'], ['no_art', 'No artwork'], ['art_low', 'Low-res art'], ['hidden', 'Hidden'], ['ignored', 'Ignored'], ['merged', 'Merged']];
+const BULK_LABEL = { ignore: 'Ignore', unignore: 'Unignore', hide: 'Hide', unhide: 'Unhide', merge: 'Merge', art: 'Re-pull artwork', hq: 'Re-pull HQ art', tag: 'Add tag', untag: 'Remove tag' };
 
 /** Flags from the server, or worked out here for an older one. */
 const mgFlags = (a) => a.flags || { zero: !a.total_secs, short: a.total_secs > 0 && a.total_secs < 300, helper: false, no_art: a.has_art === false };
@@ -1661,6 +1940,7 @@ function mgMatch(a, f) {
     case 'short': return !!fl.short && !fl.zero; // the server's `short` includes zero-time games
     case 'helper': return !!fl.helper;
     case 'no_art': return !!fl.no_art;
+    case 'art_low': return !!a.art_low;
     case 'hidden': return !!a.hidden;
     case 'ignored': return !!a.ignored;
     case 'merged': return (a.merged_from || []).length > 0;
@@ -1683,7 +1963,8 @@ function mgChips() {
   const f = prefs.get('mgF', 'all');
   const kind = prefs.get('mgKind', '');
   const base = mgData.rows.filter((a) => !kind || a.kind === kind);
-  return MG_FILTERS.map(([k, l]) => `<button type="button" class="fchip ${k === f ? 'on' : ''}" data-mgf="${k}" aria-pressed="${k === f}">${l}<span class="n">${nf.format(base.filter((a) => mgMatch(a, k)).length)}</span></button>`).join('');
+  const hasRes = mgData.rows.some((a) => 'art_low' in a);
+  return MG_FILTERS.filter(([k]) => k !== 'art_low' || hasRes).map(([k, l]) => `<button type="button" class="fchip ${k === f ? 'on' : ''}" data-mgf="${k}" aria-pressed="${k === f}">${l}<span class="n">${nf.format(base.filter((a) => mgMatch(a, k)).length)}</span></button>`).join('');
 }
 
 function mgStatus(a) {
@@ -1696,7 +1977,17 @@ function mgStatus(a) {
   if (fl.zero) b.push('<span class="tag">0h</span>');
   else if (fl.short) b.push('<span class="tag">&lt;5m</span>');
   if (fl.no_art) b.push('<span class="tag">no art</span>');
+  else if (a.art_low) b.push(`<span class="tag" data-tip="${tipEsc(artResLine(a.art_res))}">low-res art</span>`);
   return b.join(' ');
+}
+
+/** "Icon 64×64 (low) · Cover — · Banner 1920×620" for a Manage row. */
+function artResLine(r) {
+  if (!r) return 'Resolution unknown';
+  return ['banner', 'cover', 'icon', 'logo'].filter((k) => k in r).map((k) => {
+    const t = resText(r[k]);
+    return `${ART_LABEL[k]} ${t ? `${t}${r[k][0] < ART_MIN_W[k] ? ' (low)' : ''}` : '—'}`;
+  }).join(' · ');
 }
 
 function mgTable() {
@@ -1733,7 +2024,7 @@ function mgBarHTML() {
   const mergeWhy = sel.length < 1 ? '' : kinds.size > 1 ? 'Pick only executables or only Roblox experiences' : '';
   const b = (a, ic, why = '') => `<span ${why ? `data-tip="${esc(why)}"` : ''}><button type="button" class="btn sm" data-bulk="${a}" ${why ? 'disabled' : ''}>${icon(ic)}${a === 'merge' ? 'Merge into…' : BULK_LABEL[a]}</button></span>`;
   return `<div class="bb-in" role="toolbar" aria-label="Selected games"><b>${plural(sel.length, 'game')} selected</b><span class="faint">${hrs(secs)}</span><span class="grow"></span>
-    ${b('ignore', 'eye-off')}${b('unignore', 'refresh')}${b('hide', 'eye-off')}${b('unhide', 'grid')}${b('merge', 'merge', mergeWhy)}${b('art', 'image')}${b('tag', 'tag')}${b('untag', 'tag')}
+    ${b('ignore', 'eye-off')}${b('unignore', 'refresh')}${b('hide', 'eye-off')}${b('unhide', 'grid')}${b('merge', 'merge', mergeWhy)}${b('art', 'image')}${b('hq', 'image')}${b('tag', 'tag')}${b('untag', 'tag')}
     <button type="button" class="btn sm ghost" data-bulk-clear>Clear</button></div>`;
 }
 
@@ -1751,9 +2042,38 @@ function mgSync() {
   if (bar) { bar.innerHTML = mgBarHTML(); bar.classList.toggle('on', !!bar.innerHTML); }
 }
 
+/** Ask before a high-resolution re-pull: how many games, and where the art would come from. */
+async function confirmHQ(ids, lowCount) {
+  const st = await apiSoft('/api/artwork/status');
+  const key = st?.sgdb;
+  const src = key === true ? '<p>A SteamGridDB key is set: pb-track looks for the sharpest SteamGridDB banner, cover, logo and icon of each game.</p>'
+    : key === false ? '<p>No SteamGridDB key is set, so pb-track uses the best Steam store art where there is some. Set <code>steamgriddb_api_key</code> under <code>[artwork]</code> in config.toml for more.</p>'
+    : '<p class="faint">Could not check whether a SteamGridDB key is set.</p>';
+  const off = st?.remote === false ? '<div class="warnbox">Downloads are off (Settings → Artwork), so nothing will be downloaded.</div>' : '';
+  return modal({
+    title: `Re-pull HQ art for ${plural(ids.length, 'game')}`, ok: 'Re-pull HQ',
+    body: `${off}${src}${lowCount != null && ids.length > 1 ? `<p class="faint">${lowCount === ids.length ? 'All of them have' : `${nf.format(lowCount)} of them ${lowCount === 1 ? 'has' : 'have'}`} low-res art.</p>` : ''}
+      <p class="faint">Missing, low-res and store images are replaced; custom uploads are kept. Each replaced image is backed up and can be restored on the game page.</p>`,
+  });
+}
+
+async function runHQ(ids) {
+  try {
+    const r = await post('/api/artwork/refresh', { ids, force: true, hq: true, kinds: null });
+    toast(r.started === false ? 'A refresh is already running' : (r.note || `Looking for high-resolution art for ${plural(ids.length, 'game')} in the background…`), false, r.note ? 6000 : 3200);
+    return true;
+  } catch (e) { toast(e.status === 404 ? 'This needs a newer pb-track server.' : e.message, true); return false; }
+}
+
 async function mgBulk(action) {
   const ids = [...mgSel];
   if (!ids.length) return;
+  if (action === 'hq') {
+    const sel = mgData.rows.filter((r) => mgSel.has(r.id));
+    if (!(await confirmHQ(ids, sel.some((r) => 'art_low' in r) ? sel.filter((r) => r.art_low).length : null))) return;
+    if (await runHQ(ids)) { mgSel.clear(); mgSync(); setTimeout(() => { if ($('#mg-body')) afterMutation(); }, 8000); }
+    return;
+  }
   const sel = mgData.rows.filter((r) => mgSel.has(r.id));
   const body = { action, ids };
   if (action === 'merge') {
@@ -1877,8 +2197,8 @@ async function runImport(dry) {
 /** " · 12 icons, 8 covers, 10 banners cached" from /api/manage `media`: an object {icon, cover, banner}, or an older [icons, banners] / [icons, covers, banners] array. */
 function mediaHint(md) {
   if (!md) return '';
-  const o = Array.isArray(md) ? (md.length >= 3 ? { icon: md[0], cover: md[1], banner: md[2] } : { icon: md[0], banner: md[1] }) : md;
-  const parts = [['icon', 'icons'], ['cover', 'covers'], ['banner', 'banners']].filter(([k]) => o[k] != null).map(([k, w]) => `${nf.format(o[k])} ${w}`);
+  const o = Array.isArray(md) ? (md.length >= 3 ? { icon: md[0], cover: md[1], banner: md[2], logo: md[3] } : { icon: md[0], banner: md[1] }) : md;
+  const parts = [['icon', 'icons'], ['cover', 'covers'], ['banner', 'banners'], ['logo', 'logos']].filter(([k]) => o[k] != null).map(([k, w]) => `${nf.format(o[k])} ${w}`);
   return parts.length ? ` · ${parts.join(', ')} cached` : '';
 }
 
@@ -2173,6 +2493,8 @@ function artworkSection(s) {
     ${sw('artwork', 'steam_cdn', a.steam_cdn, 'Steam store art', 'Covers and banners for Steam games (needs downloads on).')}
     ${sw('artwork', 'fetch_genres', a.fetch_genres, 'Fetch genres', 'Tags from the Roblox games API and the Steam store (needs downloads on).')}
     ${numRow('artwork', 'retry_days', a.retry_days, 'Retry missing images after', 'A missing image is not looked up again sooner, unless you re-pull it.', 1, 365, 'days')}
+    <div class="set-row"><span class="set-l"><b>SteamGridDB</b><span class="faint">High-resolution banners, covers and logos. Set <code>steamgriddb_api_key</code> under <code>[artwork]</code> in config.toml; the key is never shown here.</span></span>
+      <span class="set-in btns"><span id="st-sgdb"></span><button type="button" class="btn" data-w id="art-hq">Re-pull low-res art in HQ</button></span></div>
     <div class="set-row"><span class="set-l"><b>Cache</b><span class="faint" id="st-art">Checking…</span></span>
       <span class="set-in btns"><button type="button" class="btn" id="art-missing">${icon('download')}Fetch missing now</button><button type="button" class="btn" id="art-all">${icon('refresh')}Re-pull all</button></span></div>
   </section>`;
@@ -2254,8 +2576,11 @@ async function loadArtSyncStatus() {
     el.textContent = !a ? 'Status unavailable.' : joinS(a.running ? 'Fetching now…' : null,
       a.counts ? `${nf.format(a.counts.icon || 0)} icons · ${nf.format(a.counts.cover || 0)} covers · ${nf.format(a.counts.banner || 0)} banners` : null,
       a.missing != null ? `${nf.format(a.missing)} missing` : null,
+      a.low_res ? `${nf.format(a.low_res)} low-res` : null,
       a.last ? `last run ${a.last.at_label}: ${a.last.downloaded} downloaded, ${a.last.local} local, ${a.last.failed} failed` : 'not run yet',
       a.remote === false ? 'downloads off' : null);
+    const sg = $('#st-sgdb');
+    if (sg) sg.innerHTML = a?.sgdb === true ? '<span class="badge ok">Key set</span>' : a?.sgdb === false ? '<span class="badge">Key not set</span>' : '';
   }
   const ys = $('#st-sync');
   if (ys) {
@@ -2405,6 +2730,16 @@ afterRender.settings = () => {
     toast(r.started === false ? 'A refresh is already running' : 'Fetching missing artwork in the background…');
     setTimeout(loadArtSyncStatus, 3000);
   }));
+  $('#art-hq')?.addEventListener('click', async (e) => {
+    const b = e.currentTarget;
+    const m = await apiSoft('/api/manage');
+    const rows = m ? [...(m.apps || []), ...(m.roblox || [])] : [];
+    if (!rows.some((r) => 'art_low' in r)) { toast('This needs a newer pb-track server.', true); return; }
+    const ids = rows.filter((r) => r.art_low && !r.ignored).map((r) => r.id);
+    if (!ids.length) { toast('No low-res art found'); return; }
+    if (!(await confirmHQ(ids, null))) return;
+    busy(b, async () => { await runHQ(ids); setTimeout(loadArtSyncStatus, 3000); });
+  });
   $('#art-all')?.addEventListener('click', async (e) => {
     const b = e.currentTarget;
     if (!(await modal({ title: 'Re-pull all artwork?', body: '<p class="faint">Every automatic icon, cover and banner is looked up again in the background. Custom images are kept.</p>', ok: 'Re-pull all' }))) return;

@@ -6,6 +6,7 @@ mod catalog;
 mod config;
 mod daemon;
 mod db;
+mod gamelinks;
 mod hw;
 mod mango;
 mod ops;
@@ -99,11 +100,17 @@ enum Cmd {
     },
     /// Rebuild past Roblox sessions from Sober's log files (safe to re-run)
     Backfill,
-    /// Download icons and banners into ~/.cache/pb-track/media
+    /// Download icons, covers, banners and logos into ~/.cache/pb-track/media
     FetchMedia {
         /// Re-download artwork that is already cached
         #[arg(long)]
         force: bool,
+        /// Replace missing / low-res art with the largest SteamGridDB image (Steam's 2x store art without a key)
+        #[arg(long)]
+        hq: bool,
+        /// Only this game id (repeatable), e.g. --only steam:620
+        #[arg(long = "only", value_name = "ID")]
+        only: Vec<String>,
     },
     /// Write a database snapshot to ~/.local/share/pb-track/backups now
     Backup,
@@ -305,16 +312,26 @@ fn backfill() -> Result<()> {
     Ok(())
 }
 
-fn fetch_media(force: bool) -> Result<()> {
+fn fetch_media(force: bool, hq: bool, only: Vec<String>) -> Result<()> {
     let cfg = config::Config::load_or_create()?;
-    let r = rt()?.block_on(artwork::refresh(&cfg, None, force))?;
-    let [icons, covers, banners] = media::cached_count();
+    if hq {
+        if let Some(n) = artwork::hq_note(&cfg) {
+            println!("{n}.");
+        }
+    }
+    let only: Option<std::collections::HashSet<String>> = (!only.is_empty()).then(|| only.into_iter().collect());
+    let opts = artwork::RefreshOpts { force, hq, kinds: None };
+    let r = rt()?.block_on(artwork::refresh(&cfg, only.as_ref(), &opts))?;
+    let [icons, covers, banners, logos] = media::cached_count();
     println!(
-        "{} images downloaded, {} found in local files. Cache now holds {icons} icons, {covers} covers and {banners} banners in {}.",
+        "{} images downloaded, {} found in local files. Cache now holds {icons} icons, {covers} covers, {banners} banners and {logos} logos in {}.",
         r.downloaded,
         r.local,
         media::media_dir().display()
     );
+    if r.kept > 0 {
+        println!("{} cached images were already as large as anything found and were kept.", r.kept);
+    }
     if !r.failed.is_empty() {
         println!("{} items failed or aren't available yet:", r.failed.len());
         for f in r.failed.iter().take(12) {
@@ -372,7 +389,7 @@ fn main() {
         Cmd::ImportBaseline { path } => import_baseline(path),
         Cmd::ExportBaseline { path, force } => export_baseline(path, force),
         Cmd::Backfill => backfill(),
-        Cmd::FetchMedia { force } => fetch_media(force),
+        Cmd::FetchMedia { force, hq, only } => fetch_media(force, hq, only),
         Cmd::Backup => db::Db::open().and_then(|db| {
             let cfg = config::Config::load_or_create()?;
             let p = backup::run_now(&db, cfg.backup.keep.max(1))?;
