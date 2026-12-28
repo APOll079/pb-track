@@ -125,6 +125,11 @@ pub fn steam_app_by_id(appid: u64) -> Option<SteamApp> {
     steam_apps().into_iter().find(|a| a.appid == appid)
 }
 
+/// Every installed Steam app: (appid, store name).
+pub fn steam_installed() -> Vec<(u64, String)> {
+    steam_apps().into_iter().map(|a| (a.appid, a.name)).collect()
+}
+
 /// An installed Steam app by its store name (case-insensitive).
 pub fn steam_app_by_name(name: &str) -> Option<SteamApp> {
     let n = name.trim();

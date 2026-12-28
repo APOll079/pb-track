@@ -380,6 +380,10 @@ pub fn load_contexts(db: &Db, cfg: &Config, only: Option<&HashSet<String>>) -> R
         if prefix == "steam" {
             c.steam_appid = rest.parse().ok().or_else(|| crate::stores::steam_app_by_dir(rest).map(|a| a.appid));
         }
+        // An identified Steam app (see `identify`) brings Steam / SteamGridDB art.
+        if c.steam_appid.is_none() {
+            c.steam_appid = crate::identify::ident_appid(db, &g.key);
+        }
         let ids = store_ids.get(&g.key).cloned().unwrap_or_default();
         if prefix == "lutris" {
             c.lutris_slugs.push(rest.to_string());
@@ -1270,6 +1274,10 @@ pub async fn refresh(cfg: &Config, only: Option<&HashSet<String>>, opts: &Refres
             let mut v = Vec::new();
             for c in ctxs.iter().filter(|c| c.remote_ok) {
                 let Some(appid) = c.steam_appid else { continue };
+                // The cached store description already brought its genres.
+                if crate::identify::has_desc(&db, &c.id, appid) && !opts.force {
+                    continue;
+                }
                 let has = db
                     .conn
                     .query_row("SELECT COUNT(*) FROM game_tags WHERE game_id = ?1 AND source = 'steam'", [&c.id], |r| r.get::<_, i64>(0))?

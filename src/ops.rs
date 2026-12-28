@@ -129,7 +129,7 @@ fn restore(db: &Db, rows: &Value) -> Result<()> {
             bail!("undo data has bad column names");
         }
         if t == "meta" {
-            let links_key = |v: &Value| v.as_str().is_some_and(|k| k.starts_with(LINKS_PREFIX));
+            let links_key = |v: &Value| v.as_str().is_some_and(|k| k.starts_with(LINKS_PREFIX) || k.starts_with(crate::identify::IDENT_PREFIX));
             let vals_ok = r["vals"].as_array().is_some_and(|vs| vs.iter().all(links_key));
             let k_col = r["cols"].as_array().and_then(|cs| cs.iter().position(|c| c == "k"));
             let rows_ok = r["data"].as_array().is_none_or(|rows| {
@@ -399,6 +399,35 @@ pub fn set_links(db: &Db, id: &str, name: &str, links: &[crate::gamelinks::Custo
     };
     let summary = if links.is_empty() { format!("remove links of {name}") } else { format!("set {} link(s) on {name}", links.len()) };
     execute(db, &plan, "links", &summary)
+}
+
+/// Set (Some) or clear (None) a game's identification row (`ident:<id>`),
+/// logged so it can be undone. Returns the op id (None when nothing changed).
+pub fn set_ident(db: &Db, id: &str, name: &str, ident: Option<&crate::identify::Ident>) -> Result<Option<i64>> {
+    let k = format!("{}{id}", crate::identify::IDENT_PREFIX);
+    let old = db.meta_get(&k)?.and_then(|t| serde_json::from_str::<crate::identify::Ident>(&t).ok());
+    let same = match (&old, ident) {
+        (None, None) => true,
+        (Some(a), Some(b)) => a.steam_appid == b.steam_appid && a.matched_by == b.matched_by,
+        _ => false,
+    };
+    if same {
+        return Ok(None);
+    }
+    let new = ident.map(serde_json::to_string).transpose()?;
+    let plan = Plan {
+        sels: vec![sel("meta", "k", vec![json!(k)])],
+        steps: vec![Step::SetMeta(k.clone(), new)],
+        ..Default::default()
+    };
+    let summary = match ident {
+        None => format!("clear identification of {name}"),
+        Some(i) => match i.steam_appid {
+            Some(a) => format!("identify {name} as Steam app {a}"),
+            None => format!("mark {name} as not on Steam"),
+        },
+    };
+    execute(db, &plan, "identify", &summary)
 }
 
 // ------------------------------------------------------------ bulk game actions

@@ -59,6 +59,18 @@
 .gpage .gh-tags { display: flex; flex-wrap: wrap; margin-top: 10px; font-size: 13px; color: color-mix(in srgb, var(--text) 82%, var(--bg)); }
 .gpage .gh-tags span + span::before { content: "·"; margin: 0 7px; color: var(--muted); }
 
+/* Store description: three lines, then "More". Sits low in the hero, over the densest part of the scrim. */
+.gpage .gh-about { margin-top: 12px; max-width: 64ch; }
+.gpage .gh-desc {
+  margin: 0; font-size: 14px; line-height: 1.5; color: var(--text);
+  display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 3; line-clamp: 3; overflow: hidden;
+}
+.gpage .gh-desc.open { display: block; -webkit-line-clamp: unset; line-clamp: unset; }
+.gpage .gh-more { margin: 2px 0 0; padding: 0; border: 0; background: none; font: inherit; font-size: 12.5px; color: var(--text); text-decoration: underline; text-decoration-color: var(--muted); text-underline-offset: 3px; cursor: pointer; }
+.gpage .gh-more:hover { text-decoration-color: currentColor; }
+.gpage .gh-more:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; border-radius: 2px; }
+.gpage .gh-by { margin-top: 6px; font-size: 12.5px; color: color-mix(in srgb, var(--text) 72%, var(--bg)); }
+
 .gpage .gh-acts { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-top: 18px; }
 .gpage .gh-acts .btn { height: 34px; padding: 0 14px; font-size: 13px; }
 .gpage .gh-acts .btn.gh-q { background: color-mix(in srgb, var(--bg) 62%, transparent); border-color: var(--line-2); color: var(--text); }
@@ -87,6 +99,10 @@ body.ro .gpage .gh-acts:not(:has(> :not([data-w]))) { display: none; }
 .gpage .gd-row + .gd-row { border-top: 1px solid var(--line); }
 .gpage .gd-row dt { color: var(--muted); font-size: 12.5px; }
 .gpage .gd-row dd { margin: 0; min-width: 0; overflow-wrap: anywhere; }
+.gpage .gd-id { display: flex; align-items: baseline; justify-content: space-between; gap: 12px; }
+.gpage .gd-id .btn { flex: none; margin: -4px 0; }
+.gpage .gd-a { text-decoration: underline; text-decoration-color: var(--line-2); text-underline-offset: 3px; }
+.gpage .gd-a:hover { text-decoration-color: currentColor; }
 .gpage .gd-path { font-family: ui-monospace, "JetBrains Mono", monospace; font-size: 12px; color: var(--text); background: none; padding: 0; overflow-wrap: anywhere; }
 
 .gpage .gd-env { list-style: none; margin: 0; padding: 0; display: grid; gap: 6px; }
@@ -134,7 +150,12 @@ body.ro .gpage .gh-acts:not(:has(> :not([data-w]))) { display: none; }
 .lk-row { display: grid; grid-template-columns: minmax(0, 160px) minmax(0, 1fr) 30px; gap: 8px; margin-bottom: 8px; align-items: center; }
 .lk-row .field { width: 100%; min-width: 0; }
 .lk-row .field[aria-invalid="true"] { border-color: var(--danger); }
-#lk-err:empty { display: none; }
+#lk-err:empty, #id-err:empty { display: none; }
+.id-in { display: block; width: 100%; margin: 6px 0 0; }
+.id-in[aria-invalid="true"] { border-color: var(--danger); }
+#id-err { margin-top: 8px; font-size: 12.5px; }
+.id-alt { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-top: 16px; padding-top: 14px; border-top: 1px solid var(--line); }
+.id-alt .faint { font-size: 12.5px; }
 #lk-err { margin-top: 8px; font-size: 12.5px; }
 
 /* ---------- widths ---------- */
@@ -161,3 +182,6 @@ body.ro .gpage .gh-acts:not(:has(> :not([data-w]))) { display: none; }
   .gpage .gd-env li { grid-template-columns: minmax(0, 1fr) auto; }
   .gpage .gd-env .bar { display: none; }
 }
+
+/* Settings → Artwork → Game info: hidden until the server reports identification. */
+#set-ident[hidden] { display: none; }

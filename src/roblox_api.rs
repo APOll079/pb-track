@@ -31,6 +31,20 @@ pub struct GameInfo {
     pub genre: Option<String>,
     #[serde(default)]
     pub genre_l1: Option<String>,
+    /// The experience's description (plain text, written by its creator).
+    #[serde(default)]
+    pub description: Option<String>,
+    #[serde(default)]
+    pub creator: Option<Creator>,
+    /// ISO time the experience was created.
+    #[serde(default)]
+    pub created: Option<String>,
+}
+
+#[derive(Deserialize, Clone, Debug)]
+pub struct Creator {
+    #[serde(default)]
+    pub name: Option<String>,
 }
 
 impl GameInfo {

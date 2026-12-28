@@ -20,6 +20,10 @@ use crate::report::Entry;
 #[derive(Debug, Clone, Default, PartialEq, Serialize)]
 pub struct StoreIds {
     pub steam_appid: Option<u64>,
+    /// Where the Steam appid comes from: "launcher" (detection key, installed
+    /// appmanifest) or "ident" (matched by name / set by hand; the game is not
+    /// run through Steam).
+    pub steam_source: Option<&'static str>,
     pub epic_app: Option<String>,
     pub heroic_app: Option<String>,
     pub lutris_slug: Option<String>,
@@ -92,6 +96,9 @@ pub fn store_ids_from(
     if s.steam_appid.is_none() && on_steam {
         s.steam_appid = steam_by_name(&e.name);
     }
+    if s.steam_appid.is_some() {
+        s.steam_source = Some("launcher");
+    }
     if s.epic_app.is_none() && (e.launcher == "epic" || s.heroic_app.is_some()) {
         if let Some(exe) = e.exe_path.as_deref().filter(|x| !x.is_empty()) {
             s.epic_app = epic_by_exe(exe).filter(|a| app_name_ok(a));
@@ -100,8 +107,20 @@ pub fn store_ids_from(
     s
 }
 
-/// Store ids of a game on this machine.
-pub fn store_ids(db: &Db, e: &Entry) -> StoreIds {
+/// Launcher store ids with an identified Steam appid (`ident:<id>`, see
+/// `identify`) filling in when launcher data has none.
+pub fn with_ident(mut s: StoreIds, ident: Option<&crate::identify::Ident>) -> StoreIds {
+    if s.steam_appid.is_none() {
+        if let Some(a) = ident.and_then(|i| i.steam_appid) {
+            s.steam_appid = Some(a);
+            s.steam_source = Some("ident");
+        }
+    }
+    s
+}
+
+/// Store ids from launcher data only (no identification).
+pub fn base_store_ids(db: &Db, e: &Entry) -> StoreIds {
     let mut keys = vec![e.id.clone()];
     keys.extend(e.merged_from.iter().cloned());
     let mut baseline = Vec::new();
@@ -132,8 +151,11 @@ pub fn links(e: &Entry, ids: &StoreIds, custom: &[CustomLink]) -> Vec<Link> {
     let mut v: Vec<Link> = custom.iter().map(|c| link("custom", &c.label, c.url.clone())).collect();
     let q = urlencode(&e.name);
     if let Some(a) = ids.steam_appid {
-        v.push(link("play", "Play on Steam", format!("steam://rungameid/{a}")));
-        v.push(link("library", "Open in Steam library", format!("steam://nav/games/details/{a}")));
+        // An identified game isn't run through Steam: no play / library links.
+        if ids.steam_source != Some("ident") {
+            v.push(link("play", "Play on Steam", format!("steam://rungameid/{a}")));
+            v.push(link("library", "Open in Steam library", format!("steam://nav/games/details/{a}")));
+        }
         v.push(link("store", "Steam store page", format!("https://store.steampowered.com/app/{a}/")));
         v.push(link("community", "Steam community hub", format!("https://steamcommunity.com/app/{a}")));
     }
@@ -215,14 +237,36 @@ pub fn load_custom(db: &Db, id: &str) -> Vec<CustomLink> {
         .unwrap_or_default()
 }
 
-/// `store`, `links` and `links_custom` for the game page.
+/// The link behind the game page's store button: the game's own store page
+/// (Steam, Roblox) first, else a store search. (link, is a search)
+pub fn store_link(links: &[Link]) -> Option<(&Link, bool)> {
+    let search = |l: &Link| l.label.starts_with("Search");
+    links
+        .iter()
+        .find(|l| l.kind == "store" && !search(l))
+        .or_else(|| links.iter().find(|l| l.kind == "web" && l.url.starts_with("https://www.roblox.com/games/")))
+        .map(|l| (l, false))
+        .or_else(|| links.iter().find(|l| matches!(l.kind, "store" | "web") && search(l)).map(|l| (l, true)))
+}
+
+/// `store`, `links`, `links_custom`, `store_link` and the identification /
+/// description fields (`ident`, `ident_state`, `identifiable`, `about`) for the game page.
 pub fn detail_json(db: &Db, e: &Entry) -> Value {
-    let ids = store_ids(db, e);
+    let base = base_store_ids(db, e);
+    let ident = crate::identify::load(db, &e.id);
+    let ids = with_ident(base.clone(), ident.as_ref());
     let custom = load_custom(db, &e.id);
+    let all = links(e, &ids, &custom);
+    let sl = store_link(&all).map(|(l, search)| json!({ "label": l.label, "url": l.url, "search": search }));
     json!({
         "store": ids,
-        "links": links(e, &ids, &custom),
+        "links": all,
         "links_custom": custom,
+        "store_link": sl,
+        "identifiable": crate::identify::identifiable(e, &base),
+        "ident_state": crate::identify::state(e, &base, ident.as_ref()),
+        "ident": ident.as_ref().map(crate::identify::ident_json),
+        "about": crate::identify::about_json(db, e, ids.steam_appid),
     })
 }
 

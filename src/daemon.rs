@@ -422,6 +422,8 @@ impl Daemon {
             self.last_media = now;
             if self.cfg.ui.auto_fetch_art {
                 crate::artwork::spawn_refresh(self.cfg.clone(), None, Default::default());
+                // Identify games and fetch store descriptions (local only with remote = false).
+                crate::identify::spawn(self.cfg.clone(), None, false);
             }
         }
         // Fast polling must not mean constant state-file writes.

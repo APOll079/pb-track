@@ -846,6 +846,33 @@ function hasRealArt(g, k) {
   return flag === undefined ? !isMonoUrl(url) : !!flag && !isMonoUrl(url);
 }
 
+/** Store search links (Epic, GOG, Ubisoft) keep their own label; only a real store page becomes "View in store". */
+const isSearchLink = (l) => /^search\b/i.test(l.label || '') || /\/search\b|[?&](q|term|keywords?|search)=/i.test(l.url);
+/** The one store button: the server's `store_link` when it sends one, else the first store page in the links. */
+function storeLink(g, list) {
+  const s = g.store_link;
+  const l = s && typeof s.url === 'string' && isWebUrl(s.url) && LINK_OK.test(s.url) ? { ...s, search: !!s.search }
+    : (() => { const x = list.find((k) => k.kind === 'store' && isWebUrl(k.url) && !isSearchLink(k)) || list.find((k) => /^https:\/\/(www\.)?roblox\.com\/games\/\d+/i.test(k.url)); return x ? { ...x, search: false } : null; })();
+  if (!l) return null;
+  l.text = l.search ? (l.label || linkWhere(l.url)) : /(^|\.)roblox\.com$/.test(linkWhere(l.url)) ? 'View on Roblox' : 'View in store';
+  return l;
+}
+
+/** "Developer · Publisher · 2019" from the store's about data. */
+function aboutLine(a) {
+  const dev = (a.developers || []).filter(Boolean), pub = (a.publishers || []).filter((p) => p && !dev.includes(p));
+  const year = a.release_year || String(a.release_date || '').match(/\b(19|20)\d\d\b/)?.[0];
+  return joinS(dev.length ? esc(dev.slice(0, 2).join(', ')) : null, pub.length ? esc(pub.slice(0, 2).join(', ')) : null, year || null);
+}
+
+function gameDescHTML(a) {
+  const text = a && typeof a.short_description === 'string' ? a.short_description.trim() : '';
+  const line = a ? aboutLine(a) : '';
+  if (!text && !line) return '';
+  return `<div class="gh-about">${text ? `<p class="gh-desc" id="gh-desc">${esc(text)}</p><button type="button" class="gh-more" aria-controls="gh-desc" aria-expanded="false" hidden>More</button>` : ''}
+    ${line ? `<div class="gh-by">${line}</div>` : ''}</div>`;
+}
+
 function gameHeroHTML(g) {
   const banner = hasRealArt(g, 'banner') ? localUrl(g.banner) : null;
   const cover = hasRealArt(g, 'cover') ? localUrl(g.cover) : null;
@@ -871,11 +898,15 @@ function gameHeroHTML(g) {
   const tags = (g.tags || []).slice(0, 6);
   const { list } = gameLinks(g);
   const primary = list.find((l) => l.primary) || list.find((l) => l.kind === 'play');
-  const others = list.filter((l) => l !== primary).slice(0, 3);
+  let store = storeLink(g, list);
+  if (store && primary && store.url === primary.url) store = null;
+  const others = list.filter((l) => l !== primary && l.url !== store?.url).slice(0, store ? 2 : 3);
   const plat = platformOf(g);
+  const quiet = (l, label) => `<a class="btn gh-q" ${linkAttrs(l.url)}>${esc(label)}${isWebUrl(l.url) ? icon('ext') : ''}</a>`;
   const acts = [
     primary ? `<a class="btn primary gh-play" ${linkAttrs(primary.url)}>${icon('play')}${esc(primary.label || 'Play')}</a>` : '',
-    ...others.map((l) => `<a class="btn gh-q" ${linkAttrs(l.url)}>${esc(l.label || linkWhere(l.url))}${isWebUrl(l.url) ? icon('ext') : ''}</a>`),
+    store ? quiet(store, store.text) : '',
+    ...others.map((l) => quiet(l, l.label || linkWhere(l.url))),
     g.kind !== 'rollup' ? `<button type="button" class="btn gh-q" data-w data-goart>Edit artwork</button>` : '',
     plat && plat !== g.launcher ? `<a class="btn gh-q" href="#/platform/${esc(plat)}">${esc(LNAME[plat] || plat)} overview</a>` : '',
   ].join('');
@@ -888,6 +919,7 @@ function gameHeroHTML(g) {
         <div class="gh-meta">${meta}</div>
         ${title}
         ${tags.length ? `<div class="gh-tags">${tags.map((t) => `<span>${esc(t)}</span>`).join('')}</div>` : ''}
+        ${gameDescHTML(g.about)}
         ${acts ? `<div class="gh-acts">${acts}</div>` : ''}
       </div>
     </div>
@@ -904,8 +936,9 @@ const gdRow = (k, v) => (v ? `<div class="gd-row"><dt>${k}</dt><dd>${v}</dd></di
 
 function gameAboutHTML(g) {
   const st = g.store || {};
+  const identRow = identRowHTML(g);
   const ids = joinS(
-    st.steam_appid != null ? `Steam app ${esc(st.steam_appid)}` : null,
+    st.steam_appid != null && !identRow ? `Steam app ${esc(st.steam_appid)}` : null,
     st.epic_app ? `Epic ${esc(st.epic_app)}` : null,
     st.heroic_app && st.heroic_app !== st.epic_app ? `Heroic ${esc(st.heroic_app)}` : null,
     st.lutris_slug ? `Lutris ${esc(st.lutris_slug)}` : null,
@@ -914,17 +947,84 @@ function gameAboutHTML(g) {
     ? (g.last_played_label && g.last_played_label !== g.first_played_label ? `${esc(g.first_played_label)} – ${esc(g.last_played_label)}` : esc(g.first_played_label))
     : (g.baseline_secs ? 'Baseline only (before tracking)' : '');
   const tags = g.kind === 'rollup' ? (g.tags || []).map((t) => `<span class="tchip">${esc(t)}</span>`).join('') : tagChips(g.id, g.tags);
+  const site = g.about && typeof g.about.website === 'string' && /^https?:\/\//i.test(g.about.website) ? g.about.website : '';
   const rows = [
+    identRow,
     gdRow('Genres and tags', tags || '<span class="faint">None</span>'),
     gdRow('Launcher', joinS(esc(LNAME[g.launcher] || g.launcher_label || g.launcher || ''), g.runner ? esc(g.runner) : null)),
     gdRow('Executable', g.exe_path ? `<code class="gd-path">${esc(g.exe_path)}</code>` : ''),
     gdRow('Detected as', g.raw_name && g.raw_name !== g.name ? esc(g.raw_name) : ''),
     gdRow(g.place_ids?.length > 1 ? 'Places' : 'Place', g.place_ids?.length ? g.place_ids.map(esc).join(', ') : (st.roblox_place != null ? esc(st.roblox_place) : '')),
     gdRow('Store IDs', ids),
+    gdRow('Website', site ? `<a class="gd-a" ${linkAttrs(site)}>${esc(linkWhere(site))}</a>` : ''),
     gdRow('Played', played),
     gdRow('Merged from', (g.merged_from || []).length ? g.merged_from.map(esc).join(', ') : ''),
   ].join('');
   return `<section class="gd-sec"><h2>About</h2><div class="card gd-card"><dl class="gd-dl">${rows}</dl></div></section>`;
+}
+
+const MATCHED_BY = { search: 'matched by name', local: 'from your Steam library', manual: 'set by you' };
+
+/** "Identified as" in About. Hidden on a server without identification, and for Roblox and rollups. */
+function identRowHTML(g) {
+  if (!('ident' in g) || g.kind === 'rollup' || platformOf(g) === 'roblox') return '';
+  const id = g.ident, st = g.store || {};
+  const can = g.identifiable !== false;
+  const faint = (t) => ` <span class="faint">· ${esc(t)}</span>`;
+  let v;
+  if (id && id.steam_appid != null) v = joinS(id.name ? esc(id.name) : null, `Steam app ${esc(id.steam_appid)}`) + (MATCHED_BY[id.matched_by] ? faint(MATCHED_BY[id.matched_by]) : '');
+  else if (!id && st.steam_appid != null) v = `Steam app ${esc(st.steam_appid)}${faint('from Steam')}`;
+  else if (!can) return '';
+  else if (id && id.matched_by === 'manual') v = `Not on Steam${faint('set by you')}`;
+  else if (id) v = `<span class="faint">No Steam match found${id.at_label ? ` · checked ${esc(id.at_label)}` : ''}</span>`;
+  else v = '<span class="faint">Not identified yet</span>';
+  return `<div class="gd-row"><dt>Identified as</dt><dd class="gd-id"><span>${v}</span>${can ? `<button type="button" class="btn sm ghost" data-w data-ident="${esc(g.id)}">Change</button>` : ''}</dd></div>`;
+}
+
+/** A Steam app ID from "620", a store or community page address, or a steam:// link. */
+function parseAppid(s) {
+  const t = String(s || '').trim();
+  const m = t.match(/^(\d{1,10})$/) || t.match(/(?:store\.steampowered\.com|steamcommunity\.com)\/app\/(\d{1,10})\b/i) || t.match(/^steam:\/\/(?:rungameid|run|store|nav\/games\/details)\/(\d{1,10})\b/i);
+  const n = m ? Number(m[1]) : NaN;
+  return Number.isSafeInteger(n) && n > 0 ? n : null;
+}
+
+async function editIdent(id) {
+  const g = gameData && gameData.id === id ? gameData : null;
+  const cur = g?.ident?.steam_appid;
+  const r = await modal({
+    title: `Identify ${g?.name || id}`, ok: 'Save',
+    body: `<label class="faint" for="id-in">Steam app ID or store page address</label>
+      <input class="field id-in" id="id-in" value="${cur != null ? esc(cur) : ''}" placeholder="620 or store.steampowered.com/app/620/" autocomplete="off" spellcheck="false" inputmode="url">
+      <div class="aerr" id="id-err" role="alert"></div>
+      <div class="id-alt"><button type="button" class="btn sm" data-idc="none">Not on Steam</button><button type="button" class="btn sm ghost" data-idc="clear">Clear</button>
+        <span class="faint">Clear lets pb-track identify it again on its own.</span></div>`,
+    onOpen: (box) => box.addEventListener('click', (e) => {
+      const b = e.target.closest('[data-idc]');
+      if (!b) return;
+      box.dataset.choice = b.dataset.idc;
+      $('[data-m="1"]', box).click();
+    }),
+    validate: (box) => {
+      if (box.dataset.choice) return true;
+      const ok = parseAppid($('#id-in', box).value) != null;
+      $('#id-in', box).setAttribute('aria-invalid', ok ? 'false' : 'true');
+      $('#id-err', box).textContent = ok ? '' : 'Enter a number like 620, or paste a store.steampowered.com/app/… address.';
+      if (!ok) $('#id-in', box).focus();
+      return ok;
+    },
+    collect: (box) => box.dataset.choice || parseAppid($('#id-in', box).value),
+  });
+  if (!r) return;
+  // Server bodies: an appid, null for "not on Steam", or {clear: true} to go back to automatic.
+  const body = r === 'clear' ? { clear: true } : { steam_appid: r === 'none' ? null : r };
+  try {
+    const res = await post(`/api/games/${encodeURIComponent(id)}/ident`, body);
+    const n = res.ident;
+    const msg = r === 'clear' ? 'Identification cleared' : r === 'none' ? 'Marked as not on Steam' : `Identified as ${n?.name || `Steam app ${r}`}`;
+    if (res.op_id == null) toast(msg); else toastUndo(msg, res.op_id);
+    afterMutation();
+  } catch (e) { toast(e.status === 404 ? 'Identifying games needs a newer pb-track server.' : e.message, true); }
 }
 
 /** Runtimes, drivers and kernels the game ran on, with session counts. */
@@ -1025,6 +1125,17 @@ async function editLinks(id) {
 document.addEventListener('click', (e) => {
   const l = e.target.closest('[data-editlinks]');
   if (l) { e.preventDefault(); editLinks(l.dataset.editlinks); return; }
+  const idb = e.target.closest('[data-ident]');
+  if (idb) { editIdent(idb.dataset.ident); return; }
+  const more = e.target.closest('.gh-more');
+  if (more) {
+    const d = $('#gh-desc');
+    const open = !d.classList.contains('open');
+    d.classList.toggle('open', open);
+    more.setAttribute('aria-expanded', String(open));
+    more.textContent = open ? 'Less' : 'More';
+    return;
+  }
   if (e.target.closest('[data-goart]')) {
     const sec = $('#art-sec');
     if (!sec) return;
@@ -1044,6 +1155,8 @@ document.addEventListener('error', (e) => {
 afterRender.game = (id) => {
   if (gameData && gameData.kind !== 'rollup') loadArtPanel(gameData);
   drawSessBar();
+  const desc = $('#gh-desc');
+  if (desc && desc.scrollHeight > desc.clientHeight + 2) $('.gh-more').hidden = false;
   const gb = $('#game-graph');
   if (gb) {
     const sel = $('#game-graph-pick');
@@ -1878,11 +1991,13 @@ let mgLast = null;
 let mgVerify = null; // last DB verify result
 let impFile = null; // bundle picked for import
 let impResult = null; // dry run / apply result
-const MG_FILTERS = [['all', 'All'], ['zero', 'Zero-hour'], ['short', 'Under 5 min'], ['helper', 'Helpers'], ['no_art', 'No artwork'], ['art_low', 'Low-res art'], ['hidden', 'Hidden'], ['ignored', 'Ignored'], ['merged', 'Merged']];
-const BULK_LABEL = { ignore: 'Ignore', unignore: 'Unignore', hide: 'Hide', unhide: 'Unhide', merge: 'Merge', art: 'Re-pull artwork', hq: 'Re-pull HQ art', tag: 'Add tag', untag: 'Remove tag' };
+const MG_FILTERS = [['all', 'All'], ['zero', 'Zero-hour'], ['short', 'Under 5 min'], ['helper', 'Helpers'], ['no_art', 'No artwork'], ['art_low', 'Low-res art'], ['unident', 'Unidentified'], ['hidden', 'Hidden'], ['ignored', 'Ignored'], ['merged', 'Merged']];
+const BULK_LABEL = { ignore: 'Ignore', unignore: 'Unignore', hide: 'Hide', unhide: 'Unhide', merge: 'Merge', art: 'Re-pull artwork', hq: 'Re-pull HQ art', identify: 'Identify', tag: 'Add tag', untag: 'Remove tag' };
 
 /** Flags from the server, or worked out here for an older one. */
 const mgFlags = (a) => a.flags || { zero: !a.total_secs, short: a.total_secs > 0 && a.total_secs < 300, helper: false, no_art: a.has_art === false };
+/** Not identified and worth identifying: ignored games and helpers don't count (Manage chip and Settings agree). */
+const unidentified = (a) => a.identified === false && !a.ignored && !mgFlags(a).helper;
 function mgMatch(a, f) {
   const fl = mgFlags(a);
   switch (f) {
@@ -1891,6 +2006,7 @@ function mgMatch(a, f) {
     case 'helper': return !!fl.helper;
     case 'no_art': return !!fl.no_art;
     case 'art_low': return !!a.art_low;
+    case 'unident': return unidentified(a);
     case 'hidden': return !!a.hidden;
     case 'ignored': return !!a.ignored;
     case 'merged': return (a.merged_from || []).length > 0;
@@ -1898,9 +2014,14 @@ function mgMatch(a, f) {
   }
 }
 
+/** Filters that need a field an older server does not send are left out. */
+const MG_NEEDS = { art_low: 'art_low', unident: 'identified' };
+const mgFilterOk = (k) => !MG_NEEDS[k] || mgData.rows.some((a) => MG_NEEDS[k] in a);
+
 function mgVisible() {
   const q = prefs.get('mgQ', '').trim().toLowerCase();
-  const f = prefs.get('mgF', 'all');
+  const f0 = prefs.get('mgF', 'all');
+  const f = mgFilterOk(f0) ? f0 : 'all';
   const kind = prefs.get('mgKind', '');
   const st = prefs.get('mgSort', { k: 'total_secs', d: -1 });
   const rows = mgData.rows.filter((a) => (!kind || a.kind === kind) && mgMatch(a, f)
@@ -1910,11 +2031,11 @@ function mgVisible() {
 }
 
 function mgChips() {
-  const f = prefs.get('mgF', 'all');
+  const f0 = prefs.get('mgF', 'all');
+  const f = mgFilterOk(f0) ? f0 : 'all';
   const kind = prefs.get('mgKind', '');
   const base = mgData.rows.filter((a) => !kind || a.kind === kind);
-  const hasRes = mgData.rows.some((a) => 'art_low' in a);
-  return MG_FILTERS.filter(([k]) => k !== 'art_low' || hasRes).map(([k, l]) => `<button type="button" class="fchip ${k === f ? 'on' : ''}" data-mgf="${k}" aria-pressed="${k === f}">${l}<span class="n">${nf.format(base.filter((a) => mgMatch(a, k)).length)}</span></button>`).join('');
+  return MG_FILTERS.filter(([k]) => mgFilterOk(k)).map(([k, l]) => `<button type="button" class="fchip ${k === f ? 'on' : ''}" data-mgf="${k}" aria-pressed="${k === f}">${l}<span class="n">${nf.format(base.filter((a) => mgMatch(a, k)).length)}</span></button>`).join('');
 }
 
 function mgStatus(a) {
@@ -1976,7 +2097,7 @@ function mgBarHTML() {
   const mergeWhy = sel.length < 1 ? '' : kinds.size > 1 ? 'Pick only executables or only Roblox experiences' : '';
   const b = (a, ic, why = '') => `<span ${why ? `data-tip="${esc(why)}"` : ''}><button type="button" class="btn sm" data-bulk="${a}" ${why ? 'disabled' : ''}>${icon(ic)}${a === 'merge' ? 'Merge into…' : BULK_LABEL[a]}</button></span>`;
   return `<div class="bb-in" role="toolbar" aria-label="Selected games"><b>${plural(sel.length, 'game')} selected</b><span class="faint">${hrs(secs)}</span><span class="grow"></span>
-    ${b('ignore', 'eye-off')}${b('unignore', 'refresh')}${b('hide', 'eye-off')}${b('unhide', 'grid')}${b('merge', 'merge', mergeWhy)}${b('art', 'image')}${b('hq', 'image')}${b('tag', 'tag')}${b('untag', 'tag')}
+    ${b('ignore', 'eye-off')}${b('unignore', 'refresh')}${b('hide', 'eye-off')}${b('unhide', 'grid')}${b('merge', 'merge', mergeWhy)}${b('art', 'image')}${b('hq', 'image')}${mgFilterOk('unident') ? b('identify', 'search') : ''}${b('tag', 'tag')}${b('untag', 'tag')}
     <button type="button" class="btn sm ghost" data-bulk-clear>Clear</button></div>`;
 }
 
@@ -2017,9 +2138,23 @@ async function runHQ(ids) {
   } catch (e) { toast(e.status === 404 ? 'This needs a newer pb-track server.' : e.message, true); return false; }
 }
 
+/** Look games up on the Steam store in the background; `ids` null means every unidentified game. */
+async function runIdentify(ids) {
+  try {
+    const r = await post('/api/identify', { ids, force: ids != null });
+    toast(r.started === false ? 'Identification is already running'
+      : r.note || (ids ? `Identifying ${plural(ids.length, 'game')} in the background…` : 'Identifying games in the background…'), false, r.note ? 6000 : 3200);
+    return true;
+  } catch (e) { toast(e.status === 404 ? 'Identifying games needs a newer pb-track server.' : e.message, true); return false; }
+}
+
 async function mgBulk(action) {
   const ids = [...mgSel];
   if (!ids.length) return;
+  if (action === 'identify') {
+    if (await runIdentify(ids)) { mgSel.clear(); mgSync(); setTimeout(() => { if ($('#mg-body')) afterMutation(); }, 8000); }
+    return;
+  }
   if (action === 'hq') {
     const sel = mgData.rows.filter((r) => mgSel.has(r.id));
     if (!(await confirmHQ(ids, sel.some((r) => 'art_low' in r) ? sel.filter((r) => r.art_low).length : null))) return;
@@ -2446,6 +2581,8 @@ function artworkSection(s) {
     ${numRow('artwork', 'retry_days', a.retry_days, 'Retry missing images after', 'A missing image is not looked up again sooner, unless you re-pull it.', 1, 365, 'days')}
     <div class="set-row"><span class="set-l"><b>SteamGridDB</b><span class="faint">High-resolution banners, covers and logos. Set <code>steamgriddb_api_key</code> under <code>[artwork]</code> in config.toml; the key is never shown here.</span></span>
       <span class="set-in btns"><span id="st-sgdb"></span><button type="button" class="btn" data-w id="art-hq">Re-pull low-res art in HQ</button></span></div>
+    <div class="set-row" id="set-ident" hidden><span class="set-l"><b>Game info</b><span class="faint">Matches games to the Steam store for a description and a store link, when downloads are on. <span id="st-ident"></span></span></span>
+      <span class="set-in btns"><button type="button" class="btn" data-w id="ident-run">Identify games now</button></span></div>
     <div class="set-row"><span class="set-l"><b>Cache</b><span class="faint" id="st-art">Checking…</span></span>
       <span class="set-in btns"><button type="button" class="btn" id="art-missing">${icon('download')}Fetch missing now</button><button type="button" class="btn" id="art-all">${icon('refresh')}Re-pull all</button></span></div>
   </section>`;
@@ -2519,6 +2656,18 @@ document.addEventListener('click', (e) => {
   if (!c) return;
   copyText(c.dataset.copy ?? $(`#${c.dataset.copyEl}`)?.textContent ?? '');
 });
+
+/** Settings → Artwork → Game info: shown only when the server reports identification in Manage. */
+async function loadIdentStatus() {
+  const row = $('#set-ident');
+  if (!row) return;
+  const m = await apiSoft('/api/manage');
+  const rows = m ? [...(m.apps || []), ...(m.roblox || [])].filter((r) => 'identified' in r) : [];
+  if (!rows.length) return;
+  row.hidden = false;
+  const n = rows.filter(unidentified).length;
+  $('#st-ident').textContent = n ? `${plural(n, 'game')} not identified yet.` : 'Every game is identified.';
+}
 
 async function loadArtSyncStatus() {
   const [a, y] = await Promise.all([$('#st-art') ? apiSoft('/api/artwork/status') : null, $('#st-sync') ? apiSoft('/api/sync/status') : null]);
@@ -2680,6 +2829,10 @@ afterRender.settings = () => {
     const r = await post('/api/artwork/refresh', { ids: null, force: false });
     toast(r.started === false ? 'A refresh is already running' : 'Fetching missing artwork in the background…');
     setTimeout(loadArtSyncStatus, 3000);
+  }));
+  loadIdentStatus();
+  $('#ident-run')?.addEventListener('click', (e) => busy(e.currentTarget, async () => {
+    if (await runIdentify(null)) setTimeout(loadIdentStatus, 8000);
   }));
   $('#art-hq')?.addEventListener('click', async (e) => {
     const b = e.currentTarget;

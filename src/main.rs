@@ -8,6 +8,7 @@ mod daemon;
 mod db;
 mod gamelinks;
 mod hw;
+mod identify;
 mod mango;
 mod ops;
 mod media;
@@ -109,6 +110,16 @@ enum Cmd {
         #[arg(long)]
         hq: bool,
         /// Only this game id (repeatable), e.g. --only steam:620
+        #[arg(long = "only", value_name = "ID")]
+        only: Vec<String>,
+    },
+    /// Match games to their Steam app (installed appmanifests, then the Steam store
+    /// search with [artwork] remote = true) and fetch store descriptions
+    Identify {
+        /// Re-check automatic matches and recent misses, re-fetch descriptions (manual choices stay)
+        #[arg(long)]
+        force: bool,
+        /// Only this game id (repeatable), e.g. --only wine:witcher3.exe
         #[arg(long = "only", value_name = "ID")]
         only: Vec<String>,
     },
@@ -341,6 +352,41 @@ fn fetch_media(force: bool, hq: bool, only: Vec<String>) -> Result<()> {
     Ok(())
 }
 
+fn identify(force: bool, only: Vec<String>) -> Result<()> {
+    let cfg = config::Config::load_or_create()?;
+    if let Some(n) = identify::remote_note(&cfg) {
+        println!("{n}.");
+    }
+    let only: Option<std::collections::HashSet<String>> = (!only.is_empty()).then(|| only.into_iter().collect());
+    let rt = rt()?;
+    let r = rt.block_on(identify::run(&cfg, only.as_ref(), force))?;
+    for (id, name, appid, sname, by) in &r.matched {
+        let how = if *by == "local" { "installed Steam app" } else { "Steam store search" };
+        println!("  {name} ({id}) -> {sname} (Steam app {appid}, {how})");
+    }
+    for (id, name) in &r.missed {
+        println!("  {name} ({id}): no confident match on Steam");
+    }
+    println!("{} matched, {} not found, {} descriptions fetched.", r.matched.len(), r.missed.len(), r.described);
+    if r.deferred > 0 {
+        println!("{} more games are left for the next pass (at most {} store lookups per pass).", r.deferred, identify::SEARCHES_PER_RUN);
+    }
+    if !r.failed.is_empty() {
+        println!("{} lookups failed (retried next pass):", r.failed.len());
+        for f in r.failed.iter().take(12) {
+            println!("  - {f}");
+        }
+    }
+    if !r.matched.is_empty() {
+        let ids: std::collections::HashSet<String> = r.matched.iter().map(|m| m.0.clone()).collect();
+        let a = rt.block_on(artwork::refresh(&cfg, Some(&ids), &Default::default()))?;
+        if a.downloaded + a.local > 0 {
+            println!("Artwork for matched games: {} downloaded, {} from local files.", a.downloaded, a.local);
+        }
+    }
+    Ok(())
+}
+
 fn open_browser(url: &str) {
     let _ = std::process::Command::new("xdg-open")
         .arg(url)
@@ -390,6 +436,7 @@ fn main() {
         Cmd::ExportBaseline { path, force } => export_baseline(path, force),
         Cmd::Backfill => backfill(),
         Cmd::FetchMedia { force, hq, only } => fetch_media(force, hq, only),
+        Cmd::Identify { force, only } => identify(force, only),
         Cmd::Backup => db::Db::open().and_then(|db| {
             let cfg = config::Config::load_or_create()?;
             let p = backup::run_now(&db, cfg.backup.keep.max(1))?;

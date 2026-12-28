@@ -166,6 +166,8 @@ pub fn router(db: Db, cfg: &Config) -> Router {
         .route("/api/games/{id}", get(api_game))
         .route("/api/games/{id}/perf", get(api_game_perf))
         .route("/api/games/{id}/links", post(api_game_links))
+        .route("/api/games/{id}/ident", post(api_game_ident))
+        .route("/api/identify", post(api_identify))
         .route("/api/settings", get(api_settings).post(api_settings_set).patch(api_settings_set))
         .route("/api/settings/status", get(api_settings_status))
         .route("/api/settings/export", get(api_settings_export))
@@ -501,6 +503,86 @@ async fn api_game_links(State(st): State<St>, Path(id): Path<String>, Json(b): J
 }
 
 #[derive(Deserialize)]
+struct IdentB {
+    /// A Steam appid, numeric string or store URL; null = "not on Steam";
+    /// missing = only valid together with `clear`.
+    #[serde(default, deserialize_with = "present")]
+    steam_appid: Option<Value>,
+    /// Remove the manual choice (back to automatic identification).
+    #[serde(default)]
+    clear: bool,
+}
+
+/// A field that is present, even as null, is Some.
+fn present<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<Value>, D::Error> {
+    Value::deserialize(d).map(Some)
+}
+
+/// Set what a game is on Steam by hand (logged; undoable). The description
+/// and artwork for it follow in the background.
+async fn api_game_ident(State(st): State<St>, Path(id): Path<String>, Json(b): Json<IdentB>) -> Response {
+    if let Err(e) = game_id_ok(&id) {
+        return bad(e);
+    }
+    let appid = match (&b.steam_appid, b.clear) {
+        (_, true) | (Some(Value::Null), _) => None,
+        (None, false) => return err(StatusCode::BAD_REQUEST, "send steam_appid (a number, a store URL or null) or clear: true"),
+        (Some(v), _) => match crate::identify::parse_appid(v) {
+            Some(a) => Some(a),
+            None => return err(StatusCode::BAD_REQUEST, "steam_appid must be a Steam appid or a store.steampowered.com/app/… URL"),
+        },
+    };
+    let cfg = Config::load_or_create().unwrap_or_default();
+    let r = {
+        let db = st.db.lock().unwrap();
+        let e = match Model::load(&db, &cfg) {
+            Ok(m) => match m.entry(&id) {
+                Some(e) => e.clone(),
+                None => return err(StatusCode::NOT_FOUND, format!("no such game {id}")),
+            },
+            Err(e) => return err(StatusCode::INTERNAL_SERVER_ERROR, format!("{e:#}")),
+        };
+        if !crate::identify::identifiable(&e, &crate::gamelinks::base_store_ids(&db, &e)) {
+            return err(StatusCode::BAD_REQUEST, "this game's store id is already known from its launcher");
+        }
+        let ident = (!b.clear).then(|| crate::identify::Ident {
+            steam_appid: appid,
+            name: appid.and_then(|a| crate::stores::steam_app_by_id(a).map(|s| s.name)),
+            matched_by: "manual".into(),
+            at: crate::util::now(),
+        });
+        crate::ops::set_ident(&db, &id, &e.name, ident.as_ref()).map(|op| {
+            json!({ "ok": true, "op_id": op, "ident": crate::identify::load(&db, &id).as_ref().map(crate::identify::ident_json) })
+        })
+    };
+    if r.is_ok() && !cfg!(test) {
+        crate::identify::spawn(cfg, Some([id].into_iter().collect()), false);
+    }
+    ok_json(r)
+}
+
+#[derive(Deserialize, Default)]
+struct IdentifyB {
+    ids: Option<Vec<String>>,
+    #[serde(default)]
+    force: bool,
+}
+
+/// Run an identification pass in the background (all games, or `ids`).
+async fn api_identify(body: Option<Json<IdentifyB>>) -> Response {
+    let b = body.map(|Json(b)| b).unwrap_or_default();
+    if let Some(ids) = &b.ids {
+        if let Some(e) = ids.iter().find_map(|i| game_id_ok(i).err()) {
+            return bad(e);
+        }
+    }
+    let cfg = Config::load_or_create().unwrap_or_default();
+    let note = crate::identify::remote_note(&cfg);
+    let ids = b.ids.map(|v| v.into_iter().collect());
+    Json(json!({ "ok": true, "started": crate::identify::spawn(cfg, ids, b.force), "note": note })).into_response()
+}
+
+#[derive(Deserialize)]
 struct SessQ {
     game: Option<String>,
     launcher: Option<String>,
@@ -555,9 +637,13 @@ async fn api_manage(State(st): State<St>) -> Response {
         let m = Model::load(&db, &cfg)?;
         let art = db.art_rows()?;
         let t = m.totals();
+        let idents = crate::identify::load_all(&db);
         let row = |e: &crate::report::Entry| {
             let tt = t.get(&e.id).cloned().unwrap_or_default();
             let res = crate::artwork::res_of(&e.id);
+            let ident = idents.get(&e.id);
+            let base = if e.kind == "app" { crate::gamelinks::base_store_ids(&db, e) } else { Default::default() };
+            let ident_state = crate::identify::state(e, &base, ident);
             json!({
                 "id": e.id, "name": e.name, "kind": e.kind, "launcher": e.launcher,
                 "launcher_label": launcher_label(&e.launcher), "runner": e.runner,
@@ -571,6 +657,8 @@ async fn api_manage(State(st): State<St>) -> Response {
                 "last_played_label": (tt.last_played > 0).then(|| crate::tz::when_label(m.tz, tt.last_played, m.now)),
                 "roblox_url": e.roblox_url, "secondary_url": e.secondary_url, "place_ids": e.place_ids,
                 "total_secs": tt.total(), "sessions": tt.sessions,
+                "identified": crate::identify::is_identified(ident_state), "ident_state": ident_state,
+                "ident_appid": base.steam_appid.or_else(|| ident.and_then(|i| i.steam_appid)),
             })
         };
         let mut apps: Vec<Value> = m.entries.iter().filter(|e| e.kind == "app").map(row).collect();
@@ -1570,6 +1658,8 @@ mod guard_tests {
                 ("/api/games/steam:620/links", json!({ "links": [{ "label": "Wiki", "url": "https://wiki.example.org" }] })),
                 ("/api/artwork/restore", json!({ "id": "steam:620", "kind": "cover" })),
                 ("/api/artwork/refresh", json!({ "hq": true, "kinds": ["logo"] })),
+                ("/api/games/wine:a.exe/ident", json!({ "steam_appid": 620 })),
+                ("/api/identify", json!({ "ids": null, "force": false })),
             ] {
                 let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
                 let port = listener.local_addr().unwrap().port();
@@ -1618,6 +1708,52 @@ mod guard_tests {
             assert_eq!(r.status(), StatusCode::OK);
             let (f, _) = media::find("wine:a.exe", Kind::Cover).unwrap();
             assert_eq!(std::fs::read(media::media_dir().join(f)).unwrap(), b"\x89PNG\r\n\x1a\n1");
+        });
+    }
+
+    #[test]
+    fn ident_endpoint() {
+        let (_g, _root) = crate::util::test_env();
+        block_on(async {
+            let st = test_state();
+            let body = |v: Value| IdentB { steam_appid: Some(v), clear: false };
+            let r = api_game_ident(State(st.clone()), Path("wine:a.exe".into()), Json(body(json!(620)))).await;
+            assert_eq!(r.status(), StatusCode::NOT_FOUND);
+            {
+                let db = st.db.lock().unwrap();
+                db.upsert_game("wine:a.exe", "a.exe", "wine", "/g/a.exe", "wine", None, 1).unwrap();
+                db.upsert_game("steam:620", "portal2", "steam", "/s/portal2", "steam", None, 1).unwrap();
+            }
+            let r = api_game_ident(State(st.clone()), Path("wine:a.exe".into()), Json(body(json!("https://example.org/app/1")))).await;
+            assert_eq!(r.status(), StatusCode::BAD_REQUEST);
+            let r = api_game_ident(State(st.clone()), Path("steam:620".into()), Json(body(json!(1)))).await;
+            assert_eq!(r.status(), StatusCode::BAD_REQUEST, "launcher appid is known");
+            let r = api_game_ident(State(st.clone()), Path("wine:a.exe".into()), Json(body(json!("https://store.steampowered.com/app/620/Portal_2/")))).await;
+            assert_eq!(r.status(), StatusCode::OK);
+            let v: Value = serde_json::from_slice(&axum::body::to_bytes(r.into_body(), 1 << 20).await.unwrap()).unwrap();
+            assert_eq!(v["ident"]["steam_appid"], json!(620));
+            assert_eq!(v["ident"]["matched_by"], json!("manual"));
+            let op = v["op_id"].as_i64().unwrap();
+            let r = api_game(State(st.clone()), Path("wine:a.exe".into())).await;
+            let g: Value = serde_json::from_slice(&axum::body::to_bytes(r.into_body(), 1 << 20).await.unwrap()).unwrap();
+            assert_eq!(g["ident_state"], json!("manual"));
+            assert_eq!(g["store_link"]["url"], json!("https://store.steampowered.com/app/620/"));
+            assert_eq!(g["about"], Value::Null);
+            let r = api_manage(State(st.clone())).await;
+            let m: Value = serde_json::from_slice(&axum::body::to_bytes(r.into_body(), 1 << 22).await.unwrap()).unwrap();
+            let row = m["apps"].as_array().unwrap().iter().find(|r| r["id"] == json!("wine:a.exe")).unwrap().clone();
+            assert_eq!((row["identified"].clone(), row["ident_state"].clone(), row["ident_appid"].clone()), (json!(true), json!("manual"), json!(620)));
+            // "Not on Steam", then undo back to the appid.
+            let r = api_game_ident(State(st.clone()), Path("wine:a.exe".into()), Json(body(Value::Null))).await;
+            let v: Value = serde_json::from_slice(&axum::body::to_bytes(r.into_body(), 1 << 20).await.unwrap()).unwrap();
+            assert_eq!(v["ident"]["steam_appid"], Value::Null);
+            {
+                let db = st.db.lock().unwrap();
+                crate::ops::undo(&db, v["op_id"].as_i64().unwrap()).unwrap();
+                assert_eq!(crate::identify::ident_appid(&db, "wine:a.exe"), Some(620));
+                crate::ops::undo(&db, op).unwrap();
+                assert!(crate::identify::load(&db, "wine:a.exe").is_none());
+            }
         });
     }
 
