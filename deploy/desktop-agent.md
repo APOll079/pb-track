@@ -52,6 +52,10 @@ systemctl --user daemon-reload && systemctl --user restart pb-track
 
 Notes:
 
+- One desktop agent per server: every full push replaces the server's database with this
+  desktop's, so a second agent pushing to the same server would overwrite the first.
+- The first full push goes out about 20 s after the daemon starts; failed pushes back off
+  from 15 s up to 30 min. The agent honours `HTTP(S)_PROXY` / `NO_PROXY`.
 - Do the one-time history import first if the server should start from your existing data:
   [migrate.md](migrate.md). After that, regular pushes keep it current.
 - The bundled user unit caps memory (`MemoryMax=64M`). If pushes with a large artwork cache

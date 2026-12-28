@@ -66,9 +66,10 @@ rm pb-track/data/pb-track-bundle.tar
 | `--merge` | add games/sessions not already present instead of replacing the DB |
 | `--no-config` | keep the server's config and baseline |
 | `--no-media` | skip artwork |
-| `--force` | override the import safety checks (read the dry-run warnings first; see `pb-track bundle import --help`) |
+| `--force` | import even while a local pb-track daemon is running, and replace even when the bundle has fewer sessions than the current DB (read the dry-run warnings first) |
 
-The default is replace: the whole DB is swapped after a snapshot.
+The default is replace: the whole DB is swapped after a snapshot. Stop the service first (as above);
+`--dry-run` never needs `--force`.
 
 ## Rollback
 

@@ -3,7 +3,12 @@
 The server runs `pb-track server`: the dashboard plus a sync receiver. It does not
 scan processes; your gaming desktop keeps running `pb-track daemon` and pushes its
 data to the server (see [../desktop-agent.md](../desktop-agent.md)). In receive mode
-the server is a read-only mirror: edits happen on the desktop.
+the server is a read-only mirror: edits happen on the desktop. Use one desktop agent per
+server: each push replaces the server's database with the agent's.
+
+The server downloads artwork itself (Roblox thumbnails, Steam store art, SteamGridDB). To keep
+it fully offline, set `[artwork] remote = false` in its `config.toml` (`/var/lib/pb-track/config/pb-track/`, Docker
+`./pb-track/config/pb-track/`); pushed artwork is still shown.
 
 Pick one path:
 
@@ -76,7 +81,7 @@ apt-get update && apt-get install -y curl ca-certificates
 curl -fsSLO https://raw.githubusercontent.com/APOll079/pb-track/main/deploy/proxmox/install-lxc.sh
 less install-lxc.sh                      # read it first
 bash install-lxc.sh                      # or: PB_TRACK_REF=<tag> bash install-lxc.sh
-# options: --ref <branch|tag>  --bin /path/to/pb-track  --port 7842  --dry-run
+# options: --src <git url>  --ref <branch|tag>  --bin /path/to/pb-track  --port 7842  --dry-run
 ```
 
 It builds as an unprivileged `pb-track-build` user (rustup in `/var/lib/pb-track-build`),
@@ -134,7 +139,8 @@ curl -s http://127.0.0.1:7842/api/homepage
 - `status=226/NAMESPACE` in the journal: enable `nesting=1` on the CT, or delete the
   `Protect*`/`PrivateTmp` lines in a drop-in (`systemctl edit pb-track-server`).
 - `Permission denied` under `/var/lib/pb-track`: fix ownership (see uid mapping above).
-- Sync shows 401/403: token mismatch between desktop and `/etc/pb-track/env` (or `.env`).
+- Sync shows 401: token mismatch between desktop and `/etc/pb-track/env` (or `.env`). 404 means
+  the server is not in receive mode.
   After editing the env file: `systemctl restart pb-track-server` / `docker compose up -d`.
 - `stale: true`: the desktop agent has not pushed recently: check it with
   `journalctl --user -u pb-track` on the desktop.

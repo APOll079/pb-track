@@ -78,9 +78,9 @@ Hours you played before installing pb-track (your historical baseline) belong in
 - **Tracking sources** on/off, and **Servers and matches** (see [Servers](#servers)).
 - **Telemetry and metric visibility** for every number on the dashboard.
 - **MangoHud:** log folder, `log_interval`, invisible overlay (`alpha=0`), a button that writes those settings into `MangoHud.conf` (backing it up first), auto-cleanup and retention.
-- **Artwork:** remote sources, Steam store art, genre fetching, retry interval and a SteamGridDB key (see [Artwork](#artwork)).
-- **Sync:** mode, server URL, token and intervals (see [Server](#server-proxmox--docker--desktop-agent)). Values overridden by `PB_TRACK_*` variables are marked.
-- **Homepage widget:** the `/api/homepage` URL and a ready-made gethomepage.dev snippet.
+- **Artwork:** remote downloads on/off, Steam store art, genre fetching, and the cache (see [Artwork](#artwork)).
+- **Sync:** mode, server URL, token and push status (see [Server](#server-proxmox--docker--desktop-agent)).
+- **Homepage widget:** the `/api/homepage` URL and a `services.yaml` snippet for gethomepage.dev.
 
 ## Experimental UI
 
