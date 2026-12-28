@@ -1026,12 +1026,12 @@ pub fn archetype(hours: &[i64; 24]) -> &'static str {
     let peak = (0..24).max_by_key(|&h| win(h)).unwrap_or(0);
     let mid = (peak + 1) % 24;
     match mid {
-        5..=8 => "Early Bird",
-        9..=11 => "Morning Player",
-        12..=16 => "Afternoon Adventurer",
-        17..=20 => "Evening Grinder",
-        21..=23 => "Night Owl",
-        _ => "Midnight Marauder",
+        5..=8 => "mostly early mornings",
+        9..=11 => "mostly mornings",
+        12..=16 => "mostly afternoons",
+        17..=20 => "mostly evenings",
+        21..=23 => "mostly late evenings",
+        _ => "mostly after midnight",
     }
 }
 

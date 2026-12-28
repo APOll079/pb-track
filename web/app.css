@@ -154,7 +154,7 @@ kbd {
   display: inline-flex; align-items: center; gap: 6px; height: 20px; padding: 0;
   font-size: 12px; font-weight: 500; white-space: nowrap; color: var(--muted); background: none;
 }
-.pill::before { content: ""; width: 6px; height: 6px; border-radius: 50%; background: var(--pc, var(--faint)); flex: none; }
+.pill::before { display: none; }
 .pill.plain::before { display: none; }
 .pill[data-l="roblox"] { --pc: var(--c-roblox); }
 .pill[data-l="ea"] { --pc: var(--c-ea); }
@@ -212,8 +212,7 @@ select.field.sm { background-position: calc(100% - 14px) 12px, calc(100% - 10px)
 .faint { color: var(--hint); }
 .mono { font-family: ui-monospace, "JetBrains Mono", monospace; font-size: 12px; }
 .grow { flex: 1; }
-.skel { background: var(--surface); border-radius: var(--r); animation: sk 1.4s ease-in-out infinite; }
-@keyframes sk { 50% { opacity: .55; } }
+.skel { background: var(--surface); border-radius: var(--r); }
 
 /* ---------- live hero ---------- */
 .hero {

@@ -6,7 +6,7 @@
 //! first (newest 3 per slot), so a re-pull can be undone.
 //! Ids are canonical game ids (after executable merges). Where the art comes
 //! from is decided in `artwork`; this module only knows about files, and draws
-//! a gradient monogram SVG when nothing is cached.
+//! a flat monogram SVG when nothing is cached.
 
 use anyhow::{bail, Result};
 use std::path::PathBuf;
@@ -418,7 +418,7 @@ pub fn cached_count() -> [usize; 4] {
     c
 }
 
-/// Deterministic gradient monogram SVG: shape 0 = square icon, 1 = 16:9
+/// Deterministic flat monogram SVG (a barely tinted dark tile with muted initials): shape 0 = square icon, 1 = 16:9
 /// banner, 2 = 2:3 portrait cover.
 pub fn monogram_svg(name: &str, shape: u8) -> String {
     let mut h: u32 = 2166136261;
@@ -426,7 +426,6 @@ pub fn monogram_svg(name: &str, shape: u8) -> String {
         h = (h ^ b as u32).wrapping_mul(16777619);
     }
     let hue1 = h % 360;
-    let hue2 = (hue1 + 40 + (h >> 9) % 60) % 360;
     let initials: String = {
         let words: Vec<&str> = name.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).collect();
         let mut s: String = words.iter().take(2).filter_map(|w| w.chars().next()).collect();
@@ -443,11 +442,8 @@ pub fn monogram_svg(name: &str, shape: u8) -> String {
     };
     format!(
         r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {w} {hgt}" width="{w}" height="{hgt}">
-<defs><linearGradient id="g" x1="0" y1="0" x2="1" y2="1">
-<stop offset="0" stop-color="hsl({hue1},62%,46%)"/><stop offset="1" stop-color="hsl({hue2},70%,24%)"/></linearGradient>
-<radialGradient id="r" cx="0.25" cy="0.2" r="0.9"><stop offset="0" stop-color="#fff" stop-opacity="0.22"/><stop offset="1" stop-color="#fff" stop-opacity="0"/></radialGradient></defs>
-<rect width="{w}" height="{hgt}" fill="url(#g)"/><rect width="{w}" height="{hgt}" fill="url(#r)"/>
-<text x="50%" y="53%" text-anchor="middle" dominant-baseline="middle" font-family="Inter, system-ui, sans-serif" font-weight="700" font-size="{fs}" fill="#fff" fill-opacity="0.92" letter-spacing="-4">{}</text></svg>"##,
+<rect width="{w}" height="{hgt}" fill="hsl({hue1},10%,16%)"/>
+<text x="50%" y="53%" text-anchor="middle" dominant-baseline="middle" font-family="system-ui, sans-serif" font-weight="600" font-size="{fs}" fill="hsl({hue1},8%,62%)">{}</text></svg>"##,
         esc(&initials)
     )
 }

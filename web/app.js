@@ -645,12 +645,12 @@ async function viewOverview() {
   const launcherOpts = ['', ...LORDER].map((l) => `<option value="${l}" ${l === lf ? 'selected' : ''}>${l ? LNAME[l] : 'All sources'}</option>`).join('');
   const peak = ins.peak_hour;
   return `
-    <div class="page-head"><div><h1>Overview</h1><div class="sub">Everything you’ve played · times in ${esc(s.timezone)}</div></div>
+    <div class="page-head"><div><h1>Overview</h1><div class="sub">Times in ${esc(s.timezone)}</div></div>
       ${XUI() ? '' : `<div class="export-row"><a class="btn" href="/api/export.csv">${icon('download')}CSV</a><a class="btn" href="/api/export.json">${icon('download')}JSON</a></div>`}</div>
     ${heroHTML()}
     ${kpis}
     <div class="section"><div class="section-head"><h2>Habits</h2>
-      <div style="display:flex;gap:10px;align-items:center"><span class="hint">Live + backfilled sessions only, split at local midnight</span><select class="field" id="ins-launcher">${launcherOpts}</select></div></div>
+      <div style="display:flex;gap:10px;align-items:center"><select class="field" id="ins-launcher">${launcherOpts}</select></div></div>
       <div class="grid-2">
         <div class="card chart-card"><div class="ch-head"><div><h3>Time of day</h3><div class="ch-sub">${peak != null ? `Peak hour ${pad2(peak)}:00–${pad2((peak + 1) % 24)}:00${ins.archetype ? ` · ${esc(String(ins.archetype).toLowerCase())}` : ''}` : 'No tracked sessions yet'}</div></div></div>${hoursChart(ins.hours, peak)}</div>
         <div class="card chart-card"><div class="ch-head"><div><h3>Day of week</h3></div></div>${dowChart(ins.dow)}</div>
@@ -2227,11 +2227,11 @@ async function viewManage() {
     <div class="bulkbar" id="mg-bar"></div>
     <div class="grid-2 even section">
       <div class="card xcard-box"><div class="ch-head"><div><h3>Rules</h3><div class="ch-sub">Glob patterns that merge, ignore, hide or tag games automatically</div></div></div><div id="mg-rules">${rulesHTML()}</div></div>
-      <div class="card xcard-box"><div class="ch-head"><div><h3>Recent operations</h3><div class="ch-sub">Each bulk change takes a safety snapshot first</div></div></div><div id="mg-ops">${opsHTML()}</div></div>
+      <div class="card xcard-box"><div class="ch-head"><div><h3>Recent operations</h3></div></div><div id="mg-ops">${opsHTML()}</div></div>
     </div>
     <div class="grid-2 even section">
-      <div class="card xcard-box"><div class="ch-head"><div><h3>Database</h3><div class="ch-sub">Checks are read-only</div></div></div><div id="mg-db"><div class="perf-loading"><span class="spin"></span>Loading…</div></div></div>
-      <div class="card xcard-box"><div class="ch-head"><div><h3>Import and export</h3><div class="ch-sub">A state bundle moves everything to another machine (e.g. a Proxmox server)</div></div></div>
+      <div class="card xcard-box"><div class="ch-head"><div><h3>Database</h3></div></div><div id="mg-db"><div class="perf-loading"><span class="spin"></span>Loading…</div></div></div>
+      <div class="card xcard-box"><div class="ch-head"><div><h3>Import and export</h3></div></div>
         <div class="set-row"><span class="set-l"><b>State bundle</b><span class="faint">Database, config and baseline, optionally the artwork cache (.tar)</span></span>
           <span class="set-in btns"><a class="btn sm" href="/api/bundle/export?media=1" download>${icon('download')}With artwork</a><a class="btn sm" href="/api/bundle/export?media=0" download>${icon('download')}Without</a></span></div>
         <div class="set-row"><span class="set-l"><b>Sessions and games</b><span class="faint">CSV for spreadsheets, JSON for everything</span></span>
@@ -2836,17 +2836,17 @@ async function viewOverviewX() {
   const launcherOpts = ['', ...LORDER].map((l) => `<option value="${l}" ${l === lf ? 'selected' : ''}>${l ? LNAME[l] : 'All sources'}</option>`).join('');
   const peak = ins.peak_hour;
   return `
-    <div class="page-head"><div><h1>Overview</h1><div class="sub">Everything you’ve played · times in ${esc(s.timezone)}</div></div></div>
+    <div class="page-head"><div><h1>Overview</h1><div class="sub">Times in ${esc(s.timezone)}</div></div></div>
     ${heroHTML()}
     ${kpis}
     <div class="grid-2 even section">
-      <div class="card xcard-box"><div class="ch-head"><div><h3>Top games</h3><div class="ch-sub">Live, logs and baseline combined</div></div>
+      <div class="card xcard-box"><div class="ch-head"><div><h3>Top games</h3></div>
         <select class="field sm" id="top-src" aria-label="Source">${srcOptions(prefs.get('topSrc', ''), plats)}</select></div><div id="top-body">${topGamesInner()}</div></div>
-      <div class="card xcard-box"><div class="ch-head"><div><h3>Recent games</h3><div class="ch-sub">Latest session per game</div></div>
+      <div class="card xcard-box"><div class="ch-head"><div><h3>Recent games</h3></div>
         <select class="field sm" id="rec-src" aria-label="Source">${srcOptions(prefs.get('recSrc', ''), plats)}</select></div><div id="rec-body">${recentGamesInner()}</div></div>
     </div>
     <div class="section"><div class="section-head"><h2>Habits</h2>
-      <div style="display:flex;gap:10px;align-items:center"><span class="hint">Timestamped sessions only, split at local midnight</span><select class="field" id="ins-launcher">${launcherOpts}</select></div></div>
+      <div style="display:flex;gap:10px;align-items:center"><select class="field" id="ins-launcher">${launcherOpts}</select></div></div>
       <div class="grid-2">
         <div class="card chart-card"><div class="ch-head"><div><h3>Time of day</h3><div class="ch-sub">${peak != null ? `Peak hour ${pad2(peak)}:00–${pad2((peak + 1) % 24)}:00${ins.archetype ? ` · ${esc(String(ins.archetype).toLowerCase())}` : ''}` : 'No tracked sessions yet'}</div></div></div>${hoursChart(ins.hours, peak)}</div>
         <div class="card chart-card"><div class="ch-head"><div><h3>Day of week</h3></div></div>${dowChart(ins.dow)}</div>
@@ -3174,7 +3174,7 @@ async function viewStats() {
         ${vbars(hist, (h) => h.count || 0, (h) => `<b>${tipEsc(h.label)}</b><br>${plural(h.count || 0, 'session')}`, (h) => esc(h.label))}</div>
     </div>
     <div class="section"><div class="card chart-card"><div class="ch-head"><div><h3>When you play</h3><div class="ch-sub">Weekday × hour, ${esc(s.tz || 'local time')}</div></div></div>${whHeat(s.heatmap)}</div></div>
-    <div class="section"><div class="card xcard-box"><div class="ch-head"><div><h3>Cadence</h3><div class="ch-sub">How often you come back to each game</div></div></div>
+    <div class="section"><div class="card xcard-box"><div class="ch-head"><div><h3>Cadence</h3></div></div>
       <div id="st-statsCad">${(s.cadence || []).length ? STAT_TABLES.statsCad() : '<div class="empty"><b>No sessions in this range</b></div>'}</div></div></div>`;
 }
 
