@@ -52,7 +52,6 @@ const FIELDS: &[(&str, &str, &str, &str, Ty)] = &[
     ("servers", "min_secs", "servers", "min_secs", Ty::Int(5, 600)),
     ("servers", "resolve_names", "servers", "resolve_names", Ty::Bool),
     ("mangohud", "roblox_fps_clamp", "mangohud", "roblox_fps_clamp", Ty::Bool),
-    ("ui", "experimental_ui", "ui", "experimental_ui", Ty::Bool),
     ("ui", "poweruser", "ui", "poweruser", Ty::Bool),
     ("ui", "graph_points", "ui", "graph_points", Ty::Int(0, 20_000)),
     ("ui", "top_games", "ui", "top_games", Ty::Int(3, 50)),
@@ -149,7 +148,6 @@ pub fn view(cfg: &Config) -> Value {
             "roblox_fps_clamp": m.roblox_fps_clamp,
         },
         "ui": {
-            "experimental_ui": cfg.ui.experimental_ui,
             "poweruser": cfg.ui.poweruser,
             "graph_points": cfg.ui.graph_points,
             "top_games": cfg.ui.top_games,

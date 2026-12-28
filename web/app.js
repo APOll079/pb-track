@@ -302,17 +302,14 @@ let live = { running: false, items: [] };
 let metricsSig = '';
 let uiSig = '';
 
-// ---------- interface mode (Experimental UI / Poweruser, from config.toml [ui]) ----------
-const XUI = () => (live.ui ? live.ui.experimental_ui !== false : prefs.get('xuiBoot', true));
+// ---------- interface mode (Poweruser, from config.toml [ui]) ----------
 const PU = () => !!(live.ui && live.ui.poweruser);
 const UI = (k, d) => (live.ui && live.ui[k] != null ? live.ui[k] : d);
 
 function applyMode() {
-  const x = XUI();
-  document.body.classList.toggle('xui', x);
+  document.body.classList.add('xui');
   document.body.classList.toggle('pu', PU());
-  prefs.set('xuiBoot', x);
-  if (x) loadPlatforms(); else renderPlatforms();
+  loadPlatforms();
 }
 
 // ---------- platforms (sidebar section and #/platform/<id>) ----------
@@ -333,7 +330,6 @@ async function loadPlatforms(force) {
 function renderPlatforms() {
   const el = $('#side-plat');
   if (!el) return;
-  if (!XUI()) { if (el._html !== '') { el.innerHTML = ''; el._html = ''; } return; }
   const cur = parseHash();
   const list = (platforms || PLAT_ALWAYS.map((id) => ({ id, label: LNAME[id], total_secs: 0, has_data: false })))
     .filter((p) => p.has_data || PLAT_ALWAYS.includes(p.id));
@@ -373,7 +369,7 @@ async function pollLive() {
       uiSig = us;
       applyMode();
       // Layout switched elsewhere (another tab, config.toml): redraw, unless a graph is open.
-      if (before && before.experimental_ui !== l.ui?.experimental_ui && !$('.sperf') && !location.hash.startsWith('#/settings')) render({ soft: true });
+      if (before && before.poweruser !== l.ui?.poweruser && !$('.sperf') && !location.hash.startsWith('#/settings')) render({ soft: true });
     }
     const ms = JSON.stringify(l.metrics || {});
     if (ms !== metricsSig) {
@@ -569,7 +565,7 @@ function stackedChart(series, launchers, off) {
 // ---------- router ----------
 const main = $('#main');
 let renderToken = 0;
-const routes = { '': viewOverview, library: viewLibrary, sessions: viewSessions, stats: viewStats, game: viewGame, manage: viewManage, settings: viewSettings, platform: viewPlatform };
+const routes = { '': viewOverviewX, library: viewLibrary, sessions: viewSessions, stats: viewStats, game: viewGame, manage: viewManage, settings: viewSettings, platform: viewPlatform };
 
 function parseHash() {
   const h = location.hash.replace(/^#\/?/, '');
@@ -577,10 +573,8 @@ function parseHash() {
   return { r: r || '', arg: rest.length ? decodeURIComponent(rest.join('/')) : null };
 }
 
-/** Every route works in both layouts; only the Overview has its own Experimental version. */
 function routeFn(r) {
-  if (r === '' && XUI()) return viewOverviewX;
-  return routes[r] || viewOverview;
+  return routes[r] || viewOverviewX;
 }
 
 async function render(opts = {}) {
@@ -624,41 +618,6 @@ document.addEventListener('click', (e) => {
 // ---------- overview ----------
 let insightsCache = null;
 
-async function viewOverview() {
-  const lf = prefs.get('insLauncher', '');
-  const [s, ins] = await Promise.all([api('/api/summary'), api('/api/insights' + (lf ? `?launcher=${lf}` : ''))]);
-  insightsCache = ins;
-  const tracked = s.tracked_secs, base = s.baseline_secs, total = s.total_secs || 1;
-  const mp = s.most_played;
-  const kpis = `<div class="kpis">
-    <div class="kpi"><div class="k">Total playtime</div><div class="v">${hrsSplit(s.total_secs)}</div>
-      <div class="split" data-tip="<b>${esc(hrs(tracked))}</b> tracked · <b>${esc(hrs(base))}</b> historical baseline (before tracking)"><i style="width:${(tracked / total) * 100}%;background:var(--accent)"></i><i style="width:${(base / total) * 100}%;background:var(--raised-2)"></i></div>
-      <div class="s">${hrs(tracked)} tracked · ${hrs(base)} baseline</div></div>
-    <div class="kpi"><div class="k">Tracked sessions</div><div class="v">${hrsSplit(tracked)}</div><div class="s">${hrs(s.live_secs)} live${s.backfill_secs > 0 ? ` · ${hrs(s.backfill_secs)} from Sober logs` : ''}</div></div>
-    <div class="kpi"><div class="k">Sessions played</div><div class="v">${nf.format(s.sessions)}</div><div class="s">avg ${dur(s.avg_secs)} per session</div></div>
-    <div class="kpi"><div class="k">Longest session</div><div class="v">${s.longest ? esc(dur(s.longest.secs)) : '—'}</div><div class="s">${s.longest ? `${esc(s.longest.game)} · ${esc(s.longest.date)}` : 'no sessions yet'}</div></div>
-    <div class="kpi"><div class="k">Daily streak</div><div class="v">${s.streak_current}<small> day${s.streak_current === 1 ? '' : 's'}</small></div><div class="s">longest ${s.streak_longest} day${s.streak_longest === 1 ? '' : 's'}</div></div>
-    <div class="kpi"><div class="k">Today</div><div class="v">${hrsSplit(s.today_secs)}</div><div class="s">${hrs(s.week_secs)} this week</div></div>
-    ${mp ? `<div class="kpi most" role="link" tabindex="0" data-href="${gameHref(mp.id)}">${img(mp.icon, 'icon-img', mp.name, mono(mp.name))}<div style="min-width:0;flex:1"><div class="k">Most played</div><div class="v">${esc(mp.name)}</div><div class="s" style="display:flex;gap:10px;align-items:center">${hrs(mp.secs)} ${mp.roblox_url ? ext(mp.roblox_url) : ''}</div></div></div>` : ''}
-  </div>`;
-
-  const launcherOpts = ['', ...LORDER].map((l) => `<option value="${l}" ${l === lf ? 'selected' : ''}>${l ? LNAME[l] : 'All sources'}</option>`).join('');
-  const peak = ins.peak_hour;
-  return `
-    <div class="page-head"><div><h1>Overview</h1><div class="sub">Times in ${esc(s.timezone)}</div></div>
-      ${XUI() ? '' : `<div class="export-row"><a class="btn" href="/api/export.csv">${icon('download')}CSV</a><a class="btn" href="/api/export.json">${icon('download')}JSON</a></div>`}</div>
-    ${heroHTML()}
-    ${kpis}
-    <div class="section"><div class="section-head"><h2>Habits</h2>
-      <div style="display:flex;gap:10px;align-items:center"><select class="field" id="ins-launcher">${launcherOpts}</select></div></div>
-      <div class="grid-2">
-        <div class="card chart-card"><div class="ch-head"><div><h3>Time of day</h3><div class="ch-sub">${peak != null ? `Peak hour ${pad2(peak)}:00–${pad2((peak + 1) % 24)}:00${ins.archetype ? ` · ${esc(String(ins.archetype).toLowerCase())}` : ''}` : 'No tracked sessions yet'}</div></div></div>${hoursChart(ins.hours, peak)}</div>
-        <div class="card chart-card"><div class="ch-head"><div><h3>Day of week</h3></div></div>${dowChart(ins.dow)}</div>
-      </div>
-      <div class="card chart-card" style="margin-top:12px"><div class="ch-head"><div><h3>Activity</h3></div></div>${heatmap(ins.heatmap)}</div>
-      <div class="card chart-card" style="margin-top:12px" id="stack-card">${stackCardInner(ins)}</div>
-    </div>`;
-}
 
 function stackCardInner(ins) {
   const mode = prefs.get('stackMode', 'daily');
@@ -842,7 +801,7 @@ async function viewGame(id) {
       ${stat('Last played', esc(g.last_played_label || '—'), '', 'kpi-date')}
     </div>
     ${gameDetailsHTML(g)}
-    ${XUI() ? gameGraphHTML(g) : ''}
+    ${gameGraphHTML(g)}
     ${gamePerfHTML(g.perf)}
     ${gameServersHTML(g)}
     <div class="section"><div class="grid-2">
@@ -918,7 +877,7 @@ function gameHeroHTML(g) {
     primary ? `<a class="btn primary gh-play" ${linkAttrs(primary.url)}>${icon('play')}${esc(primary.label || 'Play')}</a>` : '',
     ...others.map((l) => `<a class="btn gh-q" ${linkAttrs(l.url)}>${esc(l.label || linkWhere(l.url))}${isWebUrl(l.url) ? icon('ext') : ''}</a>`),
     g.kind !== 'rollup' ? `<button type="button" class="btn gh-q" data-w data-goart>Edit artwork</button>` : '',
-    XUI() && plat && plat !== g.launcher ? `<a class="btn gh-q" href="#/platform/${esc(plat)}">${esc(LNAME[plat] || plat)} overview</a>` : '',
+    plat && plat !== g.launcher ? `<a class="btn gh-q" href="#/platform/${esc(plat)}">${esc(LNAME[plat] || plat)} overview</a>` : '',
   ].join('');
   return `<section class="ghero ${mode}" aria-labelledby="g-title">
     <div class="gh-art" aria-hidden="true">${art}</div>
@@ -1187,7 +1146,7 @@ async function fetchSessions(reset) {
   sessState.offset += r.sessions.length;
 }
 
-/** Experimental layout: one expandable card per session. The whole card opens
+/** One expandable card per session. The whole card opens
  *  its graph; the name links to the game and the actions stay on the right. */
 function sessionCard(s) {
   // Three facts at most: when, how long, and FPS.
@@ -1210,15 +1169,7 @@ function sessionCard(s) {
 }
 
 function sessionRow(s) {
-  if (XUI()) return sessionCard(s);
-  const link = s.roblox_url ? ext(s.roblox_url, 'Roblox') : '';
-  return `<div class="srow" data-sid="${esc(s.id)}">
-    ${sessIcon(s)}
-    <div class="what"><div class="n"><a href="${gameHref(s.game_id)}">${esc(s.game)}</a></div>
-      <div class="d">${esc(s.game)} played for <b>${esc(durLong(s.duration_secs))}</b> from ${esc(s.time_range)} on ${esc(s.date_label)}${M('avg_fps') && s.perf?.avg_fps != null ? ` · <b>${fmtFps(s.perf.avg_fps)}</b> avg FPS` : ''}${M('p1_low') && s.perf?.p1_low_fps != null ? ` · ${fmtFps(s.perf.p1_low_fps)} 1% low` : ''}</div>${serverChips(s.servers)}</div>
-    <div class="tags">${envTags(s.env)}${s.open ? '<span class="live-badge">Live</span>' : ''}${s.source === 'backfill' ? '<span class="tag" data-tip="Rebuilt from Sober logs">backfill</span>' : ''}${pill(s.launcher)}${link}</div>
-    <div class="acts">${s.perf || s.open ? `<button class="btn icon sm ghost" data-perf="${esc(s.id)}" data-tip="Performance">${icon('pulse')}</button>` : ''}${s.open ? '' : `<button class="btn icon sm ghost" data-w data-split="${esc(s.id)}" data-tip="Split this session">${icon('scissors')}</button><button class="btn icon sm ghost danger" data-w data-del="${esc(s.id)}" data-tip="Delete this session">${icon('trash')}</button>`}</div>
-  </div>`;
+  return sessionCard(s);
 }
 
 /** "on play.example.org 1h 02m · other.net 12m" under a session. */
@@ -1270,10 +1221,10 @@ async function viewSessions() {
   const [games] = await Promise.all([allGames(), fetchSessions(true)]);
   const gopts = `<option value="">All games</option><option value="roblox" ${f.game === 'roblox' ? 'selected' : ''}>All Roblox experiences</option>` +
     [...games].filter((g) => g.kind !== 'rollup').sort((a, b) => a.name.localeCompare(b.name)).map((g) => `<option value="${esc(g.id)}" ${g.id === f.game ? 'selected' : ''}>${esc(g.name)}</option>`).join('');
-  const srcs = XUI() ? ['', 'minecraft', ...LORDER.filter((l) => l !== 'modrinth' && l !== 'prism')] : ['', ...LORDER];
+  const srcs = ['', 'minecraft', ...LORDER.filter((l) => l !== 'modrinth' && l !== 'prism')];
   const lopts = srcs.map((l) => `<option value="${l}" ${l === f.launcher ? 'selected' : ''}>${l ? LNAME[l] : 'All sources'}</option>`).join('');
   return `<div class="page-head"><div><h1>Sessions</h1><div class="sub" id="sess-sub"></div></div>
-      <div class="export-row">${selModeBtn()}${XUI() ? '' : `<a class="btn" href="/api/export.csv">${icon('download')}Export CSV</a><a class="btn" href="/api/export.json">${icon('download')}Export JSON</a>`}</div></div>
+      <div class="export-row">${selModeBtn()}</div></div>
     <div class="filters">
       <select class="field" id="f-game">${gopts}</select>
       <select class="field" id="f-launcher">${lopts}</select>
@@ -1590,9 +1541,9 @@ function drawPerf(box) {
   const chart = M('session_chart') ? `<div class="perf-chart-head"><div class="legend">${pills}</div><div class="pch-r"><span class="hint">${hint}</span>${modes}</div></div>
     ${rows.length ? perfChart(t, off) : `<div class="empty"><b>No telemetry for this session</b>${t.open ? 'Samples appear here within a few seconds.' : 'Sessions rebuilt from logs and older sessions have none.'}</div>`}` : '';
   const srv = (t.servers || []).length ? `<div class="perf-srv"><span class="lbl">Servers</span>${t.servers.map((x) => `<span class="srv-chip">${esc(x.label)} <span class="faint">${esc(dur(x.duration_secs))}${M('avg_fps') && x.avg_fps != null ? ` · ${fmtFps(x.avg_fps)} FPS` : ''}</span></span>`).join('')}</div>` : '';
-  // The graph leads in the Experimental layout; the classic one keeps stats first.
+  // The graph leads, then environment, servers and stats.
   const grid = `<div class="perf-stats" style="${balCols((stats.match(/class="pst"/g) || []).length, 110, 0)}">${stats}</div>`;
-  box.innerHTML = XUI() ? `${chart}${env}${srv}${grid}` : `${env}${srv}${grid}${chart}`;
+  box.innerHTML = `${chart}${env}${srv}${grid}`;
   if (!box._bound) {
     // Bound once per box: redraws replace the contents, not the box.
     box._bound = true;
@@ -2412,7 +2363,6 @@ async function viewSettings() {
       ${RO() ? '' : '<span id="save-state" class="save-state">All changes saved</span>'}</div>
     <div class="settings">
     <section class="card pad set-sec" id="set-ui"><h2>Interface</h2>
-      ${sw('ui', 'experimental_ui', s.ui.experimental_ui, 'Experimental UI', 'The overhauled dashboard: Platforms in the sidebar, top and recent games, session cards with dual-axis graphs. Off returns to the classic layout; every page works in both.')}
       ${sw('ui', 'poweruser', s.ui.poweruser, 'Poweruser mode', 'Wider limits for every threshold below, extra graph series (FPS min, frame-time max, power) and the advanced tuning section.')}
     </section>
     <section class="card pad set-sec" id="set-theme-sec"><h2>Theme</h2>
@@ -2648,7 +2598,7 @@ afterRender.settings = () => {
           live.ui = { ...(live.ui || {}), ...r.settings.ui };
           uiSig = JSON.stringify(live.ui);
           applyMode();
-          if (before.experimental_ui !== live.ui.experimental_ui || before.poweruser !== live.ui.poweruser) { swrCache.clear(); render({ soft: true }); }
+          if (before.poweruser !== live.ui.poweruser) { swrCache.clear(); render({ soft: true }); }
         }
       } catch (e) {
         setSaveState('err', e.message);
@@ -2753,7 +2703,7 @@ afterRender.settings = () => {
   }
 };
 
-// ---------- Experimental UI: game graph, Overview, platform tabs ----------
+// ---------- game graph, Overview, platform tabs ----------
 let gameData = null;
 
 /** Full-width graph of one session on a game page (latest with telemetry first). */
@@ -2768,7 +2718,7 @@ function gameGraphHTML(g) {
     <div class="card gx-graph"><div class="sperf flat" id="game-graph" data-sid="${esc(first)}"></div></div></div>`;
 }
 
-// Overview (Experimental): live card, KPIs, Top Games, Recent Games, habits.
+// Overview: live card, KPIs, Top Games, Recent Games, habits.
 let ovData = null;
 
 function srcOptions(sel, plats) {
@@ -2859,7 +2809,6 @@ async function viewOverviewX() {
 const afterOverviewClassic = afterRender[''];
 afterRender[''] = (arg) => {
   afterOverviewClassic?.(arg);
-  if (!XUI()) return;
   $('#top-src')?.addEventListener('change', (e) => { prefs.set('topSrc', e.target.value); $('#top-body').innerHTML = topGamesInner(); });
   $('#rec-src')?.addEventListener('change', (e) => { prefs.set('recSrc', e.target.value); $('#rec-body').innerHTML = recentGamesInner(); });
 };
@@ -3140,7 +3089,7 @@ function whHeat(rows) {
 async function viewStats() {
   const days = prefs.get('statsDays', '30'), lf = prefs.get('statsLauncher', '');
   const seg = `<div class="seg" id="st-range" role="group" aria-label="Range">${STAT_RANGES.map(([v, l]) => `<button type="button" data-days="${v}" class="${v === days ? 'on' : ''}" aria-pressed="${v === days}">${l}</button>`).join('')}</div>`;
-  const srcs = XUI() ? ['', 'minecraft', ...LORDER.filter((l) => l !== 'modrinth' && l !== 'prism')] : ['', ...LORDER];
+  const srcs = ['', 'minecraft', ...LORDER.filter((l) => l !== 'modrinth' && l !== 'prism')];
   const sel = `<select class="field" id="st-src" aria-label="Source">${srcs.map((l) => `<option value="${l}" ${l === lf ? 'selected' : ''}>${l ? LNAME[l] : 'All sources'}</option>`).join('')}</select>`;
   let s;
   try { s = await swr(statsQuery(), 30000); } catch (e) {
@@ -3217,7 +3166,7 @@ async function buildPalette() {
   const views = [
     { t: 'Overview', i: 'home', go: '#/' }, { t: 'Library', i: 'grid', go: '#/library' },
     { t: 'Sessions', i: 'clock', go: '#/sessions' }, { t: 'Statistics', i: 'chart', go: '#/stats' }, { t: 'Manage', i: 'sliders', go: '#/manage' }, { t: 'Settings', i: 'gear', go: '#/settings' },
-    ...(XUI() ? (platforms || []).filter((p) => p.has_data || PLAT_ALWAYS.includes(p.id)).map((p) => ({ t: `${p.label} platform`, i: PICON[p.id] || 'p-box', x: p.total_secs ? hrs(p.total_secs) : '', go: `#/platform/${p.id}` })) : []),
+    ...(platforms || []).filter((p) => p.has_data || PLAT_ALWAYS.includes(p.id)).map((p) => ({ t: `${p.label} platform`, i: PICON[p.id] || 'p-box', x: p.total_secs ? hrs(p.total_secs) : '', go: `#/platform/${p.id}` })),
   ].map((v) => ({ ...v, grp: 'Views', s: score(v.t, q) }));
   const gs = games.filter((g) => g.kind !== 'rollup').map((g) => ({ t: g.name, img: g.icon, x: hrs(g.total_secs), go: gameHref(g.id), grp: 'Games', s: score(g.name, q) }));
   const links = games.filter((g) => g.roblox_url && g.kind === 'roblox').map((g) => ({ t: `Open ${g.name} on Roblox`, i: 'ext', url: g.roblox_url, grp: 'Roblox pages', s: q ? score(g.name, q) * 0.9 : 0 }));
@@ -3281,7 +3230,7 @@ document.addEventListener('keydown', (e) => {
 // ---------- boot ----------
 loadTheme();
 applyMode();
-// The first live poll says which layout to draw (Experimental or classic).
+// The first live poll brings the [ui] settings (Poweruser) before the first render.
 pollLive().finally(() => {
   setInterval(pollLive, 1000);
   setInterval(tickTimers, 250);

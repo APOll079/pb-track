@@ -329,7 +329,7 @@ async fn api_live(State(st): State<St>) -> Response {
         "config_mtime": crate::settings::config_mtime(),
         "metrics": cfg.metrics,
         "ui": {
-            "experimental_ui": cfg.ui.experimental_ui, "poweruser": cfg.ui.poweruser,
+            "poweruser": cfg.ui.poweruser,
             "graph_points": cfg.ui.graph_points, "top_games": cfg.ui.top_games, "sessions_page": cfg.ui.sessions_page,
         },
         "title": cfg.title(),

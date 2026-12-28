@@ -140,9 +140,6 @@ const UI_BLOCK: &str = r#"
 title = ""
 # Fetch cover art and icons automatically in the background.
 auto_fetch_art = true
-# The overhauled dashboard (platform tabs, session cards, dual-axis graphs).
-# false = the classic layout. Every page works in both.
-experimental_ui = true
 # Poweruser mode: wider limits for thresholds in Settings, raw / unfiltered
 # telemetry views and the tuning knobs below.
 poweruser = false
@@ -298,9 +295,6 @@ roblox_fps_clamp = true
 title = ""
 # Fetch cover art and icons automatically in the background.
 auto_fetch_art = true
-# The overhauled dashboard (platform tabs, session cards, dual-axis graphs).
-# false = the classic layout. Every page works in both.
-experimental_ui = true
 # Poweruser mode: wider limits for thresholds in Settings, raw / unfiltered
 # telemetry views and the tuning knobs below.
 poweruser = false
@@ -595,7 +589,6 @@ impl Default for MangohudConfig {
 pub struct UiConfig {
     pub title: String,
     pub auto_fetch_art: bool,
-    pub experimental_ui: bool,
     pub poweruser: bool,
     pub graph_points: u32,
     pub top_games: u32,
@@ -607,7 +600,6 @@ impl Default for UiConfig {
         UiConfig {
             title: String::new(),
             auto_fetch_art: true,
-            experimental_ui: true,
             poweruser: false,
             graph_points: 2000,
             top_games: 8,

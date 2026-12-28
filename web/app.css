@@ -338,7 +338,7 @@ select.field.sm { background-position: calc(100% - 14px) 12px, calc(100% - 10px)
 .gcard .title { font-weight: 600; font-size: 15px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .gcard .row { display: flex; align-items: center; justify-content: space-between; gap: var(--s2); color: var(--muted); font-size: 12px; font-variant-numeric: tabular-nums; }
 .share { height: 4px; border-radius: 2px; background: var(--raised-2); overflow: hidden; }
-.share i { display: block; height: 100%; border-radius: 2px; background: var(--pc, var(--accent)); }
+.share i { display: block; height: 100%; border-radius: 2px; background: var(--muted); opacity: .55; }
 .gcard .foot { display: flex; align-items: center; justify-content: space-between; gap: var(--s2); margin-top: auto; padding-top: var(--s1); }
 
 .ccard { display: flex; flex-direction: column; border-radius: var(--r-lg); overflow: hidden; background: var(--surface); border: 1px solid var(--line); }
@@ -573,9 +573,9 @@ button:disabled { cursor: progress; }
 .srvtbl .share i { display: block; height: 100%; background: var(--accent); border-radius: 2px; }
 .srv-name { font-weight: 560; overflow-wrap: anywhere; }
 
-/* ---------- v7: Experimental UI ---------- */
+/* ---------- Platforms, Overview lists, session cards ---------- */
 /* Sidebar: theme lives in Settings, platforms get their own section. */
-.xui .theme-toggle { display: none; }
+.theme-toggle { display: none; }
 .side-plat { display: none; flex-direction: column; gap: 2px; margin-top: var(--s3); }
 .xui .side-plat { display: flex; }
 .side-h { font-size: 11px; text-transform: uppercase; letter-spacing: .04em; color: var(--hint); font-weight: 600; padding: 0 10px 6px; }
@@ -605,7 +605,7 @@ button:disabled { cursor: progress; }
 .xrow .nm b { font-weight: 560; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .xrow .sub { display: flex; align-items: center; gap: var(--s2); font-size: 12px; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; font-variant-numeric: tabular-nums; }
 .xrow .bar { height: 4px; border-radius: 2px; background: var(--raised-2); overflow: hidden; }
-.xrow .bar i { display: block; height: 100%; border-radius: 2px; background: var(--pc, var(--accent)); }
+.xrow .bar i { display: block; height: 100%; border-radius: 2px; background: var(--muted); opacity: .55; }
 .xrow .hv { text-align: right; font-weight: 600; font-variant-numeric: tabular-nums; }
 
 /* Session cards */

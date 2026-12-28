@@ -70,7 +70,7 @@ Hours you played before installing pb-track (your historical baseline) belong in
 
 **Settings** in the sidebar edits `config.toml` directly. Each change is saved immediately (comments are kept), and the indicator turns to "daemon reloaded" once the daemon has picked it up. The page covers:
 
-- **Interface:** *Experimental UI* (on by default) switches between the overhauled dashboard and the classic layout; every route (`#/`, `#/library`, `#/sessions`, `#/stats`, `#/manage`, `#/settings`, `#/game/<id>`, `#/platform/<id>`) works in both. *Poweruser mode* widens the limits of every threshold on the page (for example a 0 s minimum session, a 1 s timeline bucket or a 2000 FPS floor), adds FPS-min, frame-time-max and power series to the graphs, and shows **Poweruser tuning**: graph resolution (points per graph, 0 = every stored bucket), Top/Recent games rows, sessions per page, and Roblox FPS-cap clamping.
+- **Interface:** *Poweruser mode* widens the limits of every threshold on the page (for example a 0 s minimum session, a 1 s timeline bucket or a 2000 FPS floor), adds FPS-min, frame-time-max and power series to the graphs, and shows **Poweruser tuning**: graph resolution (points per graph, 0 = every stored bucket), Top/Recent games rows, sessions per page, and Roblox FPS-cap clamping.
 - **Theme:** Pywal or Default Dark (moved here from the sidebar).
 - **Export:** sessions as CSV, everything as JSON, `config.toml`, and a state bundle (`.tar`, see [Moving your data](#moving-your-data)).
 - **General and branding:** dashboard title, daemon and systemd status, config export, and reset to defaults (aliases, ignores, timezone and theme are kept; the old file is backed up).
@@ -82,7 +82,7 @@ Hours you played before installing pb-track (your historical baseline) belong in
 - **Sync:** mode, server URL, token and push status (see [Server](#server-proxmox--docker--desktop-agent)).
 - **Homepage widget:** the `/api/homepage` URL and a `services.yaml` snippet for gethomepage.dev.
 
-## Experimental UI
+## Dashboard layout
 
 - **Sidebar:** search (Ctrl+K), the six pages (Overview, Library, Sessions, Statistics, Manage, Settings), and a **Platforms** list: Minecraft, Roblox, Steam and Epic always, plus any other launcher with sessions. Switching is instant; pages come from a short-lived cache and refresh in the background without closing open graphs or resetting inputs.
 - **Overview:** live card, six summary cards (baseline hours are named *baseline*), **Top games** and **Recent games** with launcher badges, Europe/Stockholm times ("Today, 13:42") and a source filter, then habits.
@@ -124,7 +124,6 @@ While a game runs, pb-track looks for the server you are on and records it as a 
 
 ```toml
 [ui]
-experimental_ui = true
 poweruser = false
 graph_points = 2000   # 0 = every stored bucket
 top_games = 8
@@ -201,7 +200,7 @@ Use **one desktop agent per server**: each push replaces the server's database w
 
 ## Theme
 
-The dashboard follows Pywal / Pywalfox. It reads `$XDG_CACHE_HOME/wal/colors.json` (or the path in `[theme] wal_colors_path`), watches it, and restyles open tabs when the file changes. Use Settings → Theme (or the sidebar toggle in the classic layout) to switch between Pywal and the built-in Default Dark palette. A missing or invalid file falls back to Default Dark.
+The dashboard follows Pywal / Pywalfox. It reads `$XDG_CACHE_HOME/wal/colors.json` (or the path in `[theme] wal_colors_path`), watches it, and restyles open tabs when the file changes. Use Settings → Theme to switch between Pywal and the built-in Default Dark palette. A missing or invalid file falls back to Default Dark.
 
 ## Files
 
