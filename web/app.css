@@ -137,8 +137,6 @@ kbd {
 /* One filled style: the main action of a dialog (and the import confirm). Inside cards it looks like any button. */
 .btn.primary { background: var(--accent); border-color: transparent; color: #fff; }
 .btn.primary:hover { background: var(--accent); filter: brightness(1.08); }
-.card .btn.primary:not(#imp-apply) { background: var(--raised); border-color: var(--line-2); color: var(--text); }
-.card .btn.primary:not(#imp-apply):hover { filter: none; background: var(--raised-2); border-color: rgba(255, 255, 255, .16); }
 .btn.ghost { background: transparent; border-color: transparent; color: var(--muted); }
 .btn.ghost:hover { color: var(--text); background: rgba(255, 255, 255, .04); }
 .btn.sm { height: 26px; padding: 0 var(--s2); font-size: 12px; gap: var(--s1); }
@@ -224,7 +222,6 @@ select.field.sm { background-position: calc(100% - 14px) 12px, calc(100% - 10px)
 }
 /* The game's own art, blurred, behind the scrim. The idle state paints nothing. */
 .hero .bg { position: absolute; inset: -40px; background-size: cover; background-position: center; filter: blur(38px) saturate(1.1); opacity: .4; transform: scale(1.1); z-index: -2; }
-.hero .bg[style*="radial-gradient"] { background: none !important; }
 .hero:has(.eyebrow.idle) { min-height: 0; }
 .hero::after { content: ""; position: absolute; inset: 0; z-index: -1; background: linear-gradient(90deg, rgba(13, 15, 20, .92) 0%, rgba(13, 15, 20, .66) 45%, rgba(13, 15, 20, .2) 100%), linear-gradient(0deg, rgba(13, 15, 20, .55), transparent 55%); }
 .hero-in { display: grid; grid-template-columns: auto 1fr auto; gap: var(--s5); align-items: center; padding: var(--s5); }
@@ -247,7 +244,6 @@ select.field.sm { background-position: calc(100% - 14px) 12px, calc(100% - 10px)
 .kpis { display: grid; grid-template-columns: repeat(auto-fill, minmax(196px, 1fr)); gap: var(--s4) var(--s3); margin-top: var(--s4); }
 .kpi { padding: var(--s3) 0 var(--s1); border-top: 1px solid var(--line-2); position: relative; min-width: 0; }
 .kpi .k { font-size: 12.5px; color: var(--muted); display: flex; align-items: center; gap: 6px; }
-.kpi .k svg, .stat .k svg { display: none; }
 .kpi .v { font-size: 24px; font-weight: 600; letter-spacing: -.01em; margin-top: var(--s1); font-variant-numeric: tabular-nums; line-height: 1.2; }
 .kpi .v small { font-size: 14px; font-weight: 500; color: var(--muted); margin-left: 2px; }
 .kpi .s, .stat .s { font-size: 12px; color: var(--hint); margin-top: var(--s1); font-variant-numeric: tabular-nums; line-height: 1.45; }

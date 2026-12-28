@@ -202,7 +202,7 @@ function previewHTML(pv) {
   const tot = joinS(t.games != null ? plural(t.games, 'game') : null, t.secs != null ? `${hrs(t.secs)} of playtime` : null, t.sessions != null ? plural(t.sessions, 'session') : null);
   const warn = (pv.warnings || []).length ? `<div class="warnbox">${pv.warnings.map((x) => `<div>${esc(x)}</div>`).join('')}</div>` : '';
   const shown = ch.slice(0, 200);
-  const list = ch.length ? `<div class="pv-list"><table class="tbl"><tbody>${shown.map((c) => `<tr><td><b>${esc(c.name || c.id)}</b></td><td class="muted">${esc(c.effect || '')}</td></tr>`).join('')}</tbody></table>${ch.length > shown.length ? `<div class="faint" style="padding:8px 12px">+${ch.length - shown.length} more</div>` : ''}</div>` : '<div class="empty" style="padding:18px"><b>Nothing would change</b>The selection is already in that state.</div>';
+  const list = ch.length ? `<div class="pv-list"><table class="tbl"><tbody>${shown.map((c) => `<tr><td><b>${esc(c.name || c.id)}</b></td><td class="muted">${esc(c.effect || '')}</td></tr>`).join('')}</tbody></table>${ch.length > shown.length ? `<div class="faint" style="padding:8px 12px">+${ch.length - shown.length} more</div>` : ''}</div>` : '<div class="empty"><b>Nothing would change</b>The selection is already in that state.</div>';
   return `${tot ? `<p class="pv-tot">Affects ${esc(tot)}</p>` : ''}${warn}${list}`;
 }
 
@@ -447,9 +447,9 @@ function heroHTML() {
   const main = live.items[0];
   if (!main) {
     const sub = live.running ? 'pb-track is watching for games in the background.' : (live.offline ? 'Can’t reach the dashboard server.' : 'Start it with <code>systemctl --user start pb-track</code>.');
-    return `<section class="hero" id="hero"><div class="bg" style="background:radial-gradient(circle at 20% 30%, #2a3270, transparent 60%), radial-gradient(circle at 80% 70%, #3a1e4a, transparent 55%)"></div>
-      <div class="hero-in"><div class="art" style="display:grid;place-items:center;background:var(--raised);color:var(--faint)">${icon('moon').replace('<svg', '<svg style="width:40px;height:40px"')}</div>
-      <div><div class="eyebrow idle"><span class="dot"></span>Live now</div><h2>Nothing running</h2><div class="meta">${sub}</div></div><div></div></div></section>`;
+    return `<section class="hero" id="hero"><div class="bg"></div>
+      <div class="hero-in" style="grid-template-columns:1fr auto">
+      <div><div class="eyebrow idle"><span class="dot"></span>Idle</div><h2>Nothing running</h2><div class="meta">${sub}</div></div><div></div></div></section>`;
   }
   const others = live.items.slice(1);
   const links = [];
@@ -631,15 +631,15 @@ async function viewOverview() {
   const tracked = s.tracked_secs, base = s.baseline_secs, total = s.total_secs || 1;
   const mp = s.most_played;
   const kpis = `<div class="kpis">
-    <div class="kpi"><div class="k">${icon('clock')}Total playtime</div><div class="v">${hrsSplit(s.total_secs)}</div>
+    <div class="kpi"><div class="k">Total playtime</div><div class="v">${hrsSplit(s.total_secs)}</div>
       <div class="split" data-tip="<b>${esc(hrs(tracked))}</b> tracked · <b>${esc(hrs(base))}</b> historical baseline (before tracking)"><i style="width:${(tracked / total) * 100}%;background:var(--accent)"></i><i style="width:${(base / total) * 100}%;background:var(--raised-2)"></i></div>
       <div class="s">${hrs(tracked)} tracked · ${hrs(base)} baseline</div></div>
-    <div class="kpi"><div class="k">${icon('layers')}Tracked sessions</div><div class="v">${hrsSplit(tracked)}</div><div class="s">${hrs(s.live_secs)} live${s.backfill_secs > 0 ? ` · ${hrs(s.backfill_secs)} from Sober logs` : ''}</div></div>
-    <div class="kpi"><div class="k">${icon('list')}Sessions played</div><div class="v">${nf.format(s.sessions)}</div><div class="s">avg ${dur(s.avg_secs)} per session</div></div>
-    <div class="kpi"><div class="k">${icon('trophy')}Longest session</div><div class="v">${s.longest ? esc(dur(s.longest.secs)) : '—'}</div><div class="s">${s.longest ? `${esc(s.longest.game)} · ${esc(s.longest.date)}` : 'no sessions yet'}</div></div>
-    <div class="kpi"><div class="k">${icon('flame')}Daily streak</div><div class="v">${s.streak_current}<small> day${s.streak_current === 1 ? '' : 's'}</small></div><div class="s">longest ${s.streak_longest} day${s.streak_longest === 1 ? '' : 's'}</div></div>
-    <div class="kpi"><div class="k">${icon('clock')}Today</div><div class="v">${hrsSplit(s.today_secs)}</div><div class="s">${hrs(s.week_secs)} this week</div></div>
-    ${mp ? `<div class="kpi most" role="link" tabindex="0" data-href="${gameHref(mp.id)}">${img(mp.icon, 'icon-img', mp.name, mono(mp.name))}<div style="min-width:0;flex:1"><div class="k">${icon('trophy')}Most played</div><div class="v">${esc(mp.name)}</div><div class="s" style="display:flex;gap:10px;align-items:center">${hrs(mp.secs)} ${mp.roblox_url ? ext(mp.roblox_url) : ''}</div></div></div>` : ''}
+    <div class="kpi"><div class="k">Tracked sessions</div><div class="v">${hrsSplit(tracked)}</div><div class="s">${hrs(s.live_secs)} live${s.backfill_secs > 0 ? ` · ${hrs(s.backfill_secs)} from Sober logs` : ''}</div></div>
+    <div class="kpi"><div class="k">Sessions played</div><div class="v">${nf.format(s.sessions)}</div><div class="s">avg ${dur(s.avg_secs)} per session</div></div>
+    <div class="kpi"><div class="k">Longest session</div><div class="v">${s.longest ? esc(dur(s.longest.secs)) : '—'}</div><div class="s">${s.longest ? `${esc(s.longest.game)} · ${esc(s.longest.date)}` : 'no sessions yet'}</div></div>
+    <div class="kpi"><div class="k">Daily streak</div><div class="v">${s.streak_current}<small> day${s.streak_current === 1 ? '' : 's'}</small></div><div class="s">longest ${s.streak_longest} day${s.streak_longest === 1 ? '' : 's'}</div></div>
+    <div class="kpi"><div class="k">Today</div><div class="v">${hrsSplit(s.today_secs)}</div><div class="s">${hrs(s.week_secs)} this week</div></div>
+    ${mp ? `<div class="kpi most" role="link" tabindex="0" data-href="${gameHref(mp.id)}">${img(mp.icon, 'icon-img', mp.name, mono(mp.name))}<div style="min-width:0;flex:1"><div class="k">Most played</div><div class="v">${esc(mp.name)}</div><div class="s" style="display:flex;gap:10px;align-items:center">${hrs(mp.secs)} ${mp.roblox_url ? ext(mp.roblox_url) : ''}</div></div></div>` : ''}
   </div>`;
 
   const launcherOpts = ['', ...LORDER].map((l) => `<option value="${l}" ${l === lf ? 'selected' : ''}>${l ? LNAME[l] : 'All sources'}</option>`).join('');
@@ -652,8 +652,7 @@ async function viewOverview() {
     <div class="section"><div class="section-head"><h2>Habits</h2>
       <div style="display:flex;gap:10px;align-items:center"><span class="hint">Live + backfilled sessions only, split at local midnight</span><select class="field" id="ins-launcher">${launcherOpts}</select></div></div>
       <div class="grid-2">
-        <div class="card chart-card"><div class="ch-head"><div><h3>Time of day</h3><div class="ch-sub">${peak != null ? `Peak hour ${pad2(peak)}:00–${pad2((peak + 1) % 24)}:00` : 'No tracked sessions yet'}</div></div>
-          ${ins.archetype ? `<span class="archetype">${icon('moon')}${esc(ins.archetype)}</span>` : ''}</div>${hoursChart(ins.hours, peak)}</div>
+        <div class="card chart-card"><div class="ch-head"><div><h3>Time of day</h3><div class="ch-sub">${peak != null ? `Peak hour ${pad2(peak)}:00–${pad2((peak + 1) % 24)}:00${ins.archetype ? ` · ${esc(String(ins.archetype).toLowerCase())}` : ''}` : 'No tracked sessions yet'}</div></div></div>${hoursChart(ins.hours, peak)}</div>
         <div class="card chart-card"><div class="ch-head"><div><h3>Day of week</h3></div></div>${dowChart(ins.dow)}</div>
       </div>
       <div class="card chart-card" style="margin-top:12px"><div class="ch-head"><div><h3>Activity</h3></div></div>${heatmap(ins.heatmap)}</div>
@@ -748,7 +747,7 @@ function libBody() {
           <div class="row">${pill(g.launcher, g.runner)}<span>${pct0(g.share * 100)} of total</span></div>
           <div class="share" style="--pc:${col}"><i style="width:${Math.max(1, g.share * 100)}%"></i></div>
           <div class="row"><span>${sub}${M('avg_fps') && g.avg_fps != null ? ` · <span class="fps-tag" data-tip="Average FPS over sessions with FPS data">${fmtFps(g.avg_fps)} FPS</span>` : ''}</span><span data-tip="First played ${esc(g.first_played_label || '')}">${g.last_played_label ? esc(g.last_played_label) : esc(g.first_played_label || '')}</span></div>
-          <div class="foot">${link}${g.baseline_secs && g.tracked_secs ? `<span class="tag" data-tip="${esc(hrs(g.baseline_secs))} baseline + ${esc(hrs(g.tracked_secs))} tracked">+${hrs(g.tracked_secs)} tracked</span>` : ''}</div>
+          <div class="foot">${link}</div>
         </div></article>`;
     }).join('')}</div>`;
   }
@@ -847,7 +846,7 @@ async function viewGame(id) {
     ${gamePerfHTML(g.perf)}
     ${gameServersHTML(g)}
     <div class="section"><div class="grid-2">
-      <div class="card chart-card"><div class="ch-head"><div><h3>Time of day</h3><div class="ch-sub">${ins.peak_hour != null ? `Usually around ${pad2(ins.peak_hour)}:00` : 'No tracked sessions yet'}</div></div>${ins.archetype ? `<span class="archetype">${icon('moon')}${esc(ins.archetype)}</span>` : ''}</div>${hoursChart(ins.hours, ins.peak_hour)}</div>
+      <div class="card chart-card"><div class="ch-head"><div><h3>Time of day</h3><div class="ch-sub">${ins.peak_hour != null ? `Usually around ${pad2(ins.peak_hour)}:00${ins.archetype ? ` · ${esc(String(ins.archetype).toLowerCase())}` : ''}` : 'No tracked sessions yet'}</div></div></div>${hoursChart(ins.hours, ins.peak_hour)}</div>
       <div class="card chart-card"><div class="ch-head"><div><h3>Day of week</h3></div></div>${dowChart(ins.dow)}</div>
     </div>
     <div class="card chart-card" style="margin-top:12px"><div class="ch-head"><div><h3>Last 30 days</h3></div></div>${stackedChart(ins.stacked.daily, ins.launchers, [])}</div>
@@ -1108,7 +1107,7 @@ function gameServersHTML(g) {
   if (!list.length) {
     // Only offer the switch where it matters: games that can have servers.
     return g.kind === 'app' ? `<div class="section"><div class="section-head"><h2>Servers</h2>${toggle}</div>
-      <div class="card"><div class="empty" style="padding:18px"><b>No servers yet</b>Multiplayer servers and matches show up here while you play.</div></div></div>` : '';
+      <div class="card"><div class="empty"><b>No servers yet</b>Multiplayer servers and matches show up here while you play.</div></div></div>` : '';
   }
   const total = list.reduce((a, x) => a + x.total_secs, 0);
   const rows = list.map((x) => `<tr><td><div class="srv-name">${esc(x.label)}</div><div class="faint" style="font-size:11.5px">${esc(x.kind === 'socket' ? 'from network connections' : x.kind === 'source' ? 'from console.log' : 'from latest.log')}</div></td>
@@ -1152,7 +1151,7 @@ function gamePerfHTML(pf) {
   }
   const groups = M('patch_badges') && pf.env_groups.length ? `<table class="tbl envtbl"><thead><tr><th>GPU driver</th><th>Runtime</th><th class="r">Sessions</th><th class="r">Avg FPS</th><th class="r">1% low</th><th>Used</th></tr></thead><tbody>${pf.env_groups.map((e) => `<tr><td>${esc(e.driver)}</td><td>${esc(e.runtime)}</td><td class="r">${e.sessions}</td><td class="r">${fmtFps(e.avg_fps)}</td><td class="r">${fmtFps(e.p1_low_fps)}</td><td class="faint">${esc(e.first === e.last ? e.first : `${e.first} – ${e.last}`)}</td></tr>`).join('')}</tbody></table>` : '';
   return `<div class="section"><div class="section-head"><h2>Performance</h2><span class="hint">${pf.sessions_with_perf} session${pf.sessions_with_perf === 1 ? '' : 's'} with telemetry</span></div>
-    <div class="card gperf">${fps ? `<div class="perf-stats" style="${balCols((fps.match(/class="pst"/g) || []).length, 110, 8)}">${fps}</div>` : ''}${deltaHTML}
+    <div class="card gperf">${fps ? `<div class="perf-stats" style="${balCols((fps.match(/class="pst"/g) || []).length, 110, 0)}">${fps}</div>` : ''}${deltaHTML}
       ${hw ? `<table class="tbl hwtbl"><thead><tr><th>Hardware</th><th class="r">Average</th><th class="r">Peak</th></tr></thead><tbody>${hw}</tbody></table>` : ''}
       ${groups}</div></div>`;
 }
@@ -1205,7 +1204,7 @@ function sessionCard(s) {
     ${sessIcon(s)}
     <div class="what"><div class="n"><a href="${gameHref(s.game_id)}">${esc(s.game)}</a>${s.instance ? ` <span class="faint">· ${esc(s.instance)}</span>` : ''}</div>
       <div class="d">${meta}</div>${serverChips(s.servers)}</div>
-    <div class="tags">${envTags(s.env)}${s.open ? '<span class="live-badge"><span class="dot live"></span>LIVE</span>' : ''}${s.source === 'backfill' ? '<span class="tag" data-tip="Rebuilt from Sober logs">from logs</span>' : ''}</div>
+    <div class="tags">${envTags(s.env)}${s.open ? '<span class="live-badge"><span class="dot live"></span>Live</span>' : ''}${s.source === 'backfill' ? '<span class="tag" data-tip="Rebuilt from Sober logs">from logs</span>' : ''}</div>
     <div class="acts">${acts}<button class="btn icon sm ghost chev" data-perf="${esc(s.id)}" aria-expanded="false" data-tip="Performance graph">${icon('chev')}</button></div>
   </div>`;
 }
@@ -1217,7 +1216,7 @@ function sessionRow(s) {
     ${sessIcon(s)}
     <div class="what"><div class="n"><a href="${gameHref(s.game_id)}">${esc(s.game)}</a></div>
       <div class="d">${esc(s.game)} played for <b>${esc(durLong(s.duration_secs))}</b> from ${esc(s.time_range)} on ${esc(s.date_label)}${M('avg_fps') && s.perf?.avg_fps != null ? ` · <b>${fmtFps(s.perf.avg_fps)}</b> avg FPS` : ''}${M('p1_low') && s.perf?.p1_low_fps != null ? ` · ${fmtFps(s.perf.p1_low_fps)} 1% low` : ''}</div>${serverChips(s.servers)}</div>
-    <div class="tags">${envTags(s.env)}${s.open ? '<span class="live-badge"><span class="dot live"></span>LIVE</span>' : ''}${s.source === 'backfill' ? '<span class="tag" data-tip="Rebuilt from Sober logs">backfill</span>' : ''}${pill(s.launcher)}${link}</div>
+    <div class="tags">${envTags(s.env)}${s.open ? '<span class="live-badge"><span class="dot live"></span>Live</span>' : ''}${s.source === 'backfill' ? '<span class="tag" data-tip="Rebuilt from Sober logs">backfill</span>' : ''}${pill(s.launcher)}${link}</div>
     <div class="acts">${s.perf || s.open ? `<button class="btn icon sm ghost" data-perf="${esc(s.id)}" data-tip="Performance">${icon('pulse')}</button>` : ''}${s.open ? '' : `<button class="btn icon sm ghost" data-w data-split="${esc(s.id)}" data-tip="Split this session">${icon('scissors')}</button><button class="btn icon sm ghost danger" data-w data-del="${esc(s.id)}" data-tip="Delete this session">${icon('trash')}</button>`}</div>
   </div>`;
 }
@@ -1589,10 +1588,10 @@ function drawPerf(box) {
   const hint = rows.length ? joinS(`${nf.format(rows.length)} points`, bucket ? `${bucket}s buckets` : null,
     PU() && unf && t.unfiltered_source ? `${nf.format(t.unfiltered_source.rows)} log rows from ${t.unfiltered_source.files} file${t.unfiltered_source.files === 1 ? '' : 's'}` : null) : '';
   const chart = M('session_chart') ? `<div class="perf-chart-head"><div class="legend">${pills}</div><div class="pch-r"><span class="hint">${hint}</span>${modes}</div></div>
-    ${rows.length ? perfChart(t, off) : `<div class="empty" style="padding:18px"><b>No telemetry for this session</b>${t.open ? 'Samples appear here within a few seconds.' : 'Sessions rebuilt from logs and older sessions have none.'}</div>`}` : '';
+    ${rows.length ? perfChart(t, off) : `<div class="empty"><b>No telemetry for this session</b>${t.open ? 'Samples appear here within a few seconds.' : 'Sessions rebuilt from logs and older sessions have none.'}</div>`}` : '';
   const srv = (t.servers || []).length ? `<div class="perf-srv"><span class="lbl">Servers</span>${t.servers.map((x) => `<span class="srv-chip">${esc(x.label)} <span class="faint">${esc(dur(x.duration_secs))}${M('avg_fps') && x.avg_fps != null ? ` · ${fmtFps(x.avg_fps)} FPS` : ''}</span></span>`).join('')}</div>` : '';
   // The graph leads in the Experimental layout; the classic one keeps stats first.
-  const grid = `<div class="perf-stats" style="${balCols((stats.match(/class="pst"/g) || []).length, 110, 8)}">${stats}</div>`;
+  const grid = `<div class="perf-stats" style="${balCols((stats.match(/class="pst"/g) || []).length, 110, 0)}">${stats}</div>`;
   box.innerHTML = XUI() ? `${chart}${env}${srv}${grid}` : `${env}${srv}${grid}${chart}`;
   if (!box._bound) {
     // Bound once per box: redraws replace the contents, not the box.
@@ -1969,15 +1968,17 @@ function mgChips() {
 
 function mgStatus(a) {
   const fl = mgFlags(a);
-  const b = [];
+  // Warnings stay chips; neutral facts read as one muted line ("hidden · <5m · no art").
+  const b = [], facts = [];
   if (a.ignored) b.push('<span class="badge warn">ignored</span>');
-  if (a.hidden) b.push('<span class="badge">hidden</span>');
-  if ((a.merged_from || []).length) b.push(`<span class="badge" data-tip="${tipEsc(`Merged: ${a.merged_from.join(', ')}`)}">merged ${a.merged_from.length}</span>`);
   if (fl.helper) b.push('<span class="badge warn" data-tip="Looks like a launcher, helper, crash handler or updater">helper</span>');
-  if (fl.zero) b.push('<span class="tag">0h</span>');
-  else if (fl.short) b.push('<span class="tag">&lt;5m</span>');
-  if (fl.no_art) b.push('<span class="tag">no art</span>');
-  else if (a.art_low) b.push(`<span class="tag" data-tip="${tipEsc(artResLine(a.art_res))}">low-res art</span>`);
+  if (a.hidden) facts.push('hidden');
+  if ((a.merged_from || []).length) facts.push(`<span data-tip="${tipEsc(`Merged: ${a.merged_from.join(', ')}`)}">merged ${a.merged_from.length}</span>`);
+  if (fl.zero) facts.push('0h');
+  else if (fl.short) facts.push('&lt;5m');
+  if (fl.no_art) facts.push('no art');
+  else if (a.art_low) facts.push(`<span data-tip="${tipEsc(artResLine(a.art_res))}">low-res art</span>`);
+  if (facts.length) b.push(`<span class="faint">${facts.join(' · ')}</span>`);
   return b.join(' ');
 }
 
@@ -2102,27 +2103,27 @@ function ruleTargetHTML(kind) {
 }
 function rulesHTML() {
   const rules = mgData.rules;
-  if (rules == null) return '<div class="empty"><b>Rules need a newer pb-track server</b>Update the backend to add reusable merge / ignore rules.</div>';
+  if (rules == null) return '<div class="empty">Rules need a newer pb-track server.</div>';
   const list = rules.length ? `<div class="tbl-wrap"><table class="tbl xtbl"><thead><tr><th>Rule</th><th>Target</th><th class="r">Hits</th><th>Applied</th><th data-w>On</th><th data-w></th></tr></thead><tbody>
     ${rules.map((r) => `<tr class="${r.enabled ? '' : 'ignored'}"><td><span class="badge">${esc(r.kind)}</span> <code class="mono">${esc(r.pattern)}</code></td>
       <td>${esc(r.target_name || r.target || '—')}</td><td class="r">${nf.format(r.hits || 0)}</td><td class="muted">${esc(r.applied_label || 'never')}</td>
       <td data-w><label class="toggle"><input type="checkbox" data-rule-en="${esc(r.id)}" ${r.enabled ? 'checked' : ''} aria-label="Rule ${esc(r.pattern)} enabled"><span class="sw"></span></label></td>
       <td class="r" data-w><button type="button" class="btn icon sm ghost danger" data-rule-del="${esc(r.id)}" aria-label="Delete rule ${esc(r.pattern)}">${icon('trash')}</button></td></tr>`).join('')}</tbody></table></div>`
-    : '<div class="empty" style="padding:18px"><b>No rules yet</b>A rule acts on every game whose key or name matches, now and when new games are found.</div>';
+    : '<div class="empty"><b>No rules yet</b>A rule acts on every game whose key or name matches, now and when new games are found.</div>';
   const kind = prefs.get('ruleKind', 'ignore');
   return `${list}<div class="rule-form" data-w>
       <select class="field sm" id="rule-kind" aria-label="Rule kind">${RULE_KINDS.map(([k, l]) => `<option value="${k}" ${k === kind ? 'selected' : ''}>${l}</option>`).join('')}</select>
       <input class="field sm mono" id="rule-pat" placeholder="glob, e.g. *crashhandler*" aria-label="Pattern (case-insensitive glob over key and name)">
       <span id="rule-tw">${ruleTargetHTML(kind)}</span>
       <button type="button" class="btn sm" id="rule-add">Add rule</button><span class="grow"></span>
-      <button type="button" class="btn sm primary" id="rules-apply">Preview &amp; apply rules</button></div>`;
+      <button type="button" class="btn sm" id="rules-apply">Preview &amp; apply rules</button></div>`;
 }
 
 // Ops log --------------------------------------------------------------
 function opsHTML() {
   const ops = mgData.ops;
-  if (ops == null) return '<div class="empty"><b>Operations log needs a newer pb-track server</b></div>';
-  if (!ops.length) return '<div class="empty" style="padding:18px"><b>No operations yet</b>Bulk changes show up here, with Undo.</div>';
+  if (ops == null) return '<div class="empty">The operations log needs a newer pb-track server.</div>';
+  if (!ops.length) return '<div class="empty"><b>No operations yet</b>Bulk changes show up here, with Undo.</div>';
   return `<div class="oplist">${ops.map((o) => `<div class="op ${o.undone_at_label ? 'undone' : ''}"><div class="op-t"><b>${esc(o.summary || o.action)}</b>
       <span class="faint">${esc(joinS(o.at_label, o.action, o.snapshot ? `snapshot ${o.snapshot}` : null))}</span></div>
       ${o.undone_at_label ? `<span class="badge">undone ${esc(o.undone_at_label)}</span>` : o.can_undo ? `<button type="button" class="btn sm" data-w data-undo="${esc(o.id)}">${icon('undo')}Undo</button>` : '<span class="faint">no undo</span>'}</div>`).join('')}</div>`;
@@ -2806,7 +2807,7 @@ function recentGamesInner() {
   if (!list.length) return '<div class="empty"><b>No recent sessions</b>Sessions from this source show up here.</div>';
   return `<div class="xlist">${list.map((s) => `<a class="xrow rec" href="${gameHref(s.game_id)}">
       ${img(s.icon, 'icon-img', '', mono(s.game))}
-      <span class="nm"><b>${esc(s.game)}</b><span class="sub faint">${s.open ? '<span class="live-badge"><span class="dot live"></span>LIVE</span> ' : ''}${esc(`${s.when_label} – ${s.open ? 'now' : s.end_clock}`)} · ${esc(dur(s.duration_secs))}${s.perf?.avg_fps != null && M('avg_fps') ? ` · ${fmtFps(s.perf.avg_fps)} FPS` : ''}</span></span>
+      <span class="nm"><b>${esc(s.game)}</b><span class="sub faint">${s.open ? '<span class="live-badge"><span class="dot live"></span>Live</span> ' : ''}${esc(`${s.when_label} – ${s.open ? 'now' : s.end_clock}`)} · ${esc(dur(s.duration_secs))}${s.perf?.avg_fps != null && M('avg_fps') ? ` · ${fmtFps(s.perf.avg_fps)} FPS` : ''}</span></span>
       ${pill(byId.get(s.game_id)?.launcher || s.launcher)}${icon('chev-r')}</a>`).join('')}</div>`;
 }
 
@@ -2821,7 +2822,7 @@ async function viewOverviewX() {
   ovData = { games: gl.games, recent: rec.sessions, byId, plats };
   const tracked = s.tracked_secs, base = s.baseline_secs, total = s.total_secs || 1;
   const lg = s.longest ? byId.get(s.longest.game_id) : null;
-  const kpi = (ic, k, v, sub, extra = '', tipText = '') => `<div class="kpi"${tipText ? ` data-tip="${esc(tipText)}"` : ''}><div class="k">${icon(ic)}${k}</div><div class="v">${v}</div>${extra}<div class="s">${sub}</div></div>`;
+  const kpi = (ic, k, v, sub, extra = '', tipText = '') => `<div class="kpi"${tipText ? ` data-tip="${esc(tipText)}"` : ''}><div class="k">${k}</div><div class="v">${v}</div>${extra}<div class="s">${sub}</div></div>`;
   const kpis = `<div class="kpis xkpis six">
     ${kpi('clock', 'Total playtime', hrsSplit(s.total_secs), `${hrs(tracked)} tracked · ${hrs(base)} baseline`,
       `<div class="split"><i style="width:${(tracked / total) * 100}%;background:var(--accent)"></i><i style="width:${(base / total) * 100}%;background:var(--raised-2)"></i></div>`,
@@ -2847,8 +2848,7 @@ async function viewOverviewX() {
     <div class="section"><div class="section-head"><h2>Habits</h2>
       <div style="display:flex;gap:10px;align-items:center"><span class="hint">Timestamped sessions only, split at local midnight</span><select class="field" id="ins-launcher">${launcherOpts}</select></div></div>
       <div class="grid-2">
-        <div class="card chart-card"><div class="ch-head"><div><h3>Time of day</h3><div class="ch-sub">${peak != null ? `Peak hour ${pad2(peak)}:00–${pad2((peak + 1) % 24)}:00` : 'No tracked sessions yet'}</div></div>
-          ${ins.archetype ? `<span class="archetype">${icon('moon')}${esc(ins.archetype)}</span>` : ''}</div>${hoursChart(ins.hours, peak)}</div>
+        <div class="card chart-card"><div class="ch-head"><div><h3>Time of day</h3><div class="ch-sub">${peak != null ? `Peak hour ${pad2(peak)}:00–${pad2((peak + 1) % 24)}:00${ins.archetype ? ` · ${esc(String(ins.archetype).toLowerCase())}` : ''}` : 'No tracked sessions yet'}</div></div></div>${hoursChart(ins.hours, peak)}</div>
         <div class="card chart-card"><div class="ch-head"><div><h3>Day of week</h3></div></div>${dowChart(ins.dow)}</div>
       </div>
       <div class="card chart-card" style="margin-top:12px" id="stack-card">${stackCardInner(ins)}</div>
@@ -2956,9 +2956,9 @@ async function viewPlatform(id) {
     const ctypes = [['', 'All types'], ...['mod', 'resourcepack', 'shader'].filter((k) => p.content.some((x) => x.kind === k)).map((k) => [k, `${CONTENT_LABEL[k]}s`])];
     return `${head('Minecraft', `Unified playtime across ${esc(via)} · ${tz}`)}
       <div class="kpis xkpis">
-        ${platKpi(`${icon('clock')}Total Minecraft playtime`, hrsSplit(p.total_secs), `${nf.format(p.sessions)} session${p.sessions === 1 ? '' : 's'}${p.sessions ? ` · ${dur(p.avg_secs)} avg session` : ''}`)}
-        <div class="kpi wide2"><div class="k">${icon('layers')}Launchers combined</div>${launcherChips(p)}${p.instances?.length ? `<div class="s">${p.instances.length} instance${p.instances.length === 1 ? '' : 's'}: ${esc(p.instances.map((x) => x.name).slice(0, 4).join(', '))}${p.instances.length > 4 ? '…' : ''}</div>` : ''}</div>
-        ${platKpi(`${icon('globe')}Servers and worlds visited`, nf.format(p.places.length), placeSub)}
+        ${platKpi(`Total Minecraft playtime`, hrsSplit(p.total_secs), `${nf.format(p.sessions)} session${p.sessions === 1 ? '' : 's'}${p.sessions ? ` · ${dur(p.avg_secs)} avg session` : ''}`)}
+        <div class="kpi wide2"><div class="k">Launchers combined</div>${launcherChips(p)}${p.instances?.length ? `<div class="s">${p.instances.length} instance${p.instances.length === 1 ? '' : 's'}: ${esc(p.instances.map((x) => x.name).slice(0, 4).join(', '))}${p.instances.length > 4 ? '…' : ''}</div>` : ''}</div>
+        ${platKpi(`Servers and worlds visited`, nf.format(p.places.length), placeSub)}
         ${M('avg_fps') ? fpsKpi(p, esc(p.edition)) : ''}
       </div>
       <div class="section"><div class="card xcard-box"><div class="ch-head"><div><h3>Servers, worlds and realms</h3><div class="ch-sub">Server descriptions are the server’s own MOTD${p.places.some((x) => x.kind === 'server' && !x.motd) ? ' (looked up while you play, when “Look up server names” is on)' : ''}</div></div>
@@ -2973,9 +2973,9 @@ async function viewPlatform(id) {
     const exp = p.games.length;
     return `${head('Roblox', `Every experience with its own time · live, Sober logs and historical baseline · ${tz}`)}
       <div class="kpis xkpis">
-        ${platKpi(`${icon('clock')}Total Roblox playtime`, hrsSplit(p.total_secs), `${hrs(p.tracked_secs)} tracked · ${hrs(p.baseline_secs)} baseline`)}
-        ${platKpi(`${icon('layers')}Experiences`, nf.format(exp), p.games[0] ? `most played: ${esc(p.games[0].name)}` : 'none yet')}
-        ${platKpi(`${icon('list')}Sessions`, nf.format(p.sessions), p.sessions ? `${dur(p.avg_secs)} avg · longest ${dur(p.longest_secs)}` : 'no timestamped sessions')}
+        ${platKpi(`Total Roblox playtime`, hrsSplit(p.total_secs), `${hrs(p.tracked_secs)} tracked · ${hrs(p.baseline_secs)} baseline`)}
+        ${platKpi(`Experiences`, nf.format(exp), p.games[0] ? `most played: ${esc(p.games[0].name)}` : 'none yet')}
+        ${platKpi(`Sessions`, nf.format(p.sessions), p.sessions ? `${dur(p.avg_secs)} avg · longest ${dur(p.longest_secs)}` : 'no timestamped sessions')}
         ${M('avg_fps') ? fpsKpi(p, 'capped FPS') : ''}
       </div>
       <div class="section"><div class="card xcard-box"><div class="ch-head"><div><h3>Experiences</h3><div class="ch-sub">Time per experience; several places of one game count together</div></div>
@@ -2985,9 +2985,9 @@ async function viewPlatform(id) {
   }
   return `${head(p.label, `${nf.format(p.games.length)} game${p.games.length === 1 ? '' : 's'} · ${tz}`)}
     <div class="kpis xkpis">
-      ${platKpi(`${icon('clock')}Total ${esc(p.label)} playtime`, hrsSplit(p.total_secs), p.baseline_secs ? `${hrs(p.tracked_secs)} tracked · ${hrs(p.baseline_secs)} baseline` : `${nf.format(p.sessions)} sessions`)}
-      ${platKpi(`${icon('grid')}Games`, nf.format(p.games.length), p.games[0] ? `most played: ${esc(p.games[0].name)}` : (id === 'steam' ? 'Steam tracking may be off in Settings → Tracking sources' : 'nothing played here yet'))}
-      ${platKpi(`${icon('list')}Sessions`, nf.format(p.sessions), p.sessions ? `${dur(p.avg_secs)} avg · last ${esc(p.last_played_label || '')}` : 'no sessions yet')}
+      ${platKpi(`Total ${esc(p.label)} playtime`, hrsSplit(p.total_secs), p.baseline_secs ? `${hrs(p.tracked_secs)} tracked · ${hrs(p.baseline_secs)} baseline` : `${nf.format(p.sessions)} sessions`)}
+      ${platKpi(`Games`, nf.format(p.games.length), p.games[0] ? `most played: ${esc(p.games[0].name)}` : (id === 'steam' ? 'Steam tracking may be off in Settings → Tracking sources' : 'nothing played here yet'))}
+      ${platKpi(`Sessions`, nf.format(p.sessions), p.sessions ? `${dur(p.avg_secs)} avg · last ${esc(p.last_played_label || '')}` : 'no sessions yet')}
       ${M('avg_fps') ? fpsKpi(p, '') : ''}
     </div>
     <div class="section"><div class="card xcard-box"><div class="ch-head"><div><h3>Games</h3></div>
@@ -3149,7 +3149,7 @@ async function viewStats() {
   }
   statsData = s;
   const st = s.streaks || {};
-  const kpi = (ic, k, v, sub) => `<div class="kpi"><div class="k">${icon(ic)}${k}</div><div class="v">${v}</div><div class="s">${sub}</div></div>`;
+  const kpi = (ic, k, v, sub) => `<div class="kpi"><div class="k">${k}</div><div class="v">${v}</div><div class="s">${sub}</div></div>`;
   const weekly = s.weekly || [], monthly = s.monthly || [], hist = s.length_hist || [];
   const sumW = weekly.reduce((a, w) => a + (w.secs || 0), 0);
   return `<div class="page-head"><div><h1>Statistics</h1><div class="sub">${esc(s.range_label || '')} · times in ${esc(s.tz || 'local time')}</div></div><div class="st-ctl">${seg}${sel}</div></div>
