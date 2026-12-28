@@ -433,13 +433,13 @@ function tickTimers() {
 function renderSideLive() {
   const foot = $('#side-foot');
   // Quiet when all is well; a dot only appears when something needs attention.
-  if (live.offline) foot.innerHTML = '<span class="dot bad"></span><span>Dashboard offline</span>';
+  if (live.offline) foot.innerHTML = '<span class="foot-warn">Dashboard offline</span>';
   else if (live.running) foot.innerHTML = `<span data-tip="pb-track daemon, pid ${esc(live.pid)}">Tracking</span>`;
-  else if (live.mode === 'receive') foot.innerHTML = live.mirror?.stale ? '<span class="dot bad"></span><span>Desktop hasn’t synced lately</span>' : '<span>Mirror of your desktop</span>';
-  else foot.innerHTML = '<span class="dot bad"></span><span>Not tracking: daemon stopped</span>';
+  else if (live.mode === 'receive') foot.innerHTML = live.mirror?.stale ? '<span class="foot-warn">Desktop hasn’t synced lately</span>' : '<span>Mirror of your desktop</span>';
+  else foot.innerHTML = '<span class="foot-warn">Not tracking: daemon stopped</span>';
   const main = live.items[0];
   $('#side-live').innerHTML = main
-    ? `<a class="mini" href="${gameHref(main.id)}">${img(main.icon, '', main.name, mono(main.name))}<div class="t"><div class="n">${esc(main.name)}</div><div class="c"><span class="js-timer" data-start="${main.started_at}">--:--:--</span></div></div><span class="dot live"></span></a>`
+    ? `<a class="mini" href="${gameHref(main.id)}">${img(main.icon, '', main.name, mono(main.name))}<div class="t"><div class="n">${esc(main.name)}</div><div class="c"><span class="js-timer" data-start="${main.started_at}">--:--:--</span></div></div></a>`
     : '';
 }
 
@@ -449,7 +449,7 @@ function heroHTML() {
     const sub = live.running ? 'pb-track is watching for games in the background.' : (live.offline ? 'Can’t reach the dashboard server.' : 'Start it with <code>systemctl --user start pb-track</code>.');
     return `<section class="hero" id="hero"><div class="bg"></div>
       <div class="hero-in" style="grid-template-columns:1fr auto">
-      <div><div class="eyebrow idle"><span class="dot"></span>Idle</div><h2>Nothing running</h2><div class="meta">${sub}</div></div><div></div></div></section>`;
+      <div><div class="eyebrow idle">Idle</div><h2>Nothing running</h2><div class="meta">${sub}</div></div><div></div></div></section>`;
   }
   const others = live.items.slice(1);
   const links = [];
@@ -460,7 +460,7 @@ function heroHTML() {
     <div class="hero-in">
       <a href="${gameHref(main.id)}">${img(main.icon, 'art', main.name, mono(main.name))}</a>
       <div style="min-width:0">
-        <div class="eyebrow"><span class="dot live"></span>Live now${main.in_menus ? ' · in the Sober menu' : ''}</div>
+        <div class="eyebrow">Live now${main.in_menus ? ' · in the Sober menu' : ''}</div>
         <h2><a href="${gameHref(main.id)}">${esc(main.name)}</a></h2>
         <div class="meta">${pill(main.launcher, main.runner)}${M('patch_badges') && main.runtime && main.runtime !== 'native' ? `<span class="tag" data-tip="Compatibility runtime">${esc(main.runtime)}</span>` : ''}${links.join('')}</div>
         ${main.server ? `<div class="srv-now"><span class="lbl">${main.server.kind === 'source' && main.server.label.endsWith('(local)') ? 'Map' : 'Server'}</span><b>${esc(main.server.label)}</b><span class="faint">for <span class="js-timer" data-start="${main.server.started_at}">${clock(nowSec() - main.server.started_at)}</span></span></div>` : ''}
@@ -1204,7 +1204,7 @@ function sessionCard(s) {
     ${sessIcon(s)}
     <div class="what"><div class="n"><a href="${gameHref(s.game_id)}">${esc(s.game)}</a>${s.instance ? ` <span class="faint">· ${esc(s.instance)}</span>` : ''}</div>
       <div class="d">${meta}</div>${serverChips(s.servers)}</div>
-    <div class="tags">${envTags(s.env)}${s.open ? '<span class="live-badge"><span class="dot live"></span>Live</span>' : ''}${s.source === 'backfill' ? '<span class="tag" data-tip="Rebuilt from Sober logs">from logs</span>' : ''}</div>
+    <div class="tags">${envTags(s.env)}${s.open ? '<span class="live-badge">Live</span>' : ''}${s.source === 'backfill' ? '<span class="tag" data-tip="Rebuilt from Sober logs">from logs</span>' : ''}</div>
     <div class="acts">${acts}<button class="btn icon sm ghost chev" data-perf="${esc(s.id)}" aria-expanded="false" data-tip="Performance graph">${icon('chev')}</button></div>
   </div>`;
 }
@@ -1216,7 +1216,7 @@ function sessionRow(s) {
     ${sessIcon(s)}
     <div class="what"><div class="n"><a href="${gameHref(s.game_id)}">${esc(s.game)}</a></div>
       <div class="d">${esc(s.game)} played for <b>${esc(durLong(s.duration_secs))}</b> from ${esc(s.time_range)} on ${esc(s.date_label)}${M('avg_fps') && s.perf?.avg_fps != null ? ` · <b>${fmtFps(s.perf.avg_fps)}</b> avg FPS` : ''}${M('p1_low') && s.perf?.p1_low_fps != null ? ` · ${fmtFps(s.perf.p1_low_fps)} 1% low` : ''}</div>${serverChips(s.servers)}</div>
-    <div class="tags">${envTags(s.env)}${s.open ? '<span class="live-badge"><span class="dot live"></span>Live</span>' : ''}${s.source === 'backfill' ? '<span class="tag" data-tip="Rebuilt from Sober logs">backfill</span>' : ''}${pill(s.launcher)}${link}</div>
+    <div class="tags">${envTags(s.env)}${s.open ? '<span class="live-badge">Live</span>' : ''}${s.source === 'backfill' ? '<span class="tag" data-tip="Rebuilt from Sober logs">backfill</span>' : ''}${pill(s.launcher)}${link}</div>
     <div class="acts">${s.perf || s.open ? `<button class="btn icon sm ghost" data-perf="${esc(s.id)}" data-tip="Performance">${icon('pulse')}</button>` : ''}${s.open ? '' : `<button class="btn icon sm ghost" data-w data-split="${esc(s.id)}" data-tip="Split this session">${icon('scissors')}</button><button class="btn icon sm ghost danger" data-w data-del="${esc(s.id)}" data-tip="Delete this session">${icon('trash')}</button>`}</div>
   </div>`;
 }
@@ -2807,7 +2807,7 @@ function recentGamesInner() {
   if (!list.length) return '<div class="empty"><b>No recent sessions</b>Sessions from this source show up here.</div>';
   return `<div class="xlist">${list.map((s) => `<a class="xrow rec" href="${gameHref(s.game_id)}">
       ${img(s.icon, 'icon-img', '', mono(s.game))}
-      <span class="nm"><b>${esc(s.game)}</b><span class="sub faint">${s.open ? '<span class="live-badge"><span class="dot live"></span>Live</span> ' : ''}${esc(`${s.when_label} – ${s.open ? 'now' : s.end_clock}`)} · ${esc(dur(s.duration_secs))}${s.perf?.avg_fps != null && M('avg_fps') ? ` · ${fmtFps(s.perf.avg_fps)} FPS` : ''}</span></span>
+      <span class="nm"><b>${esc(s.game)}</b><span class="sub faint">${s.open ? '<span class="live-badge">Live</span> ' : ''}${esc(`${s.when_label} – ${s.open ? 'now' : s.end_clock}`)} · ${esc(dur(s.duration_secs))}${s.perf?.avg_fps != null && M('avg_fps') ? ` · ${fmtFps(s.perf.avg_fps)} FPS` : ''}</span></span>
       ${pill(byId.get(s.game_id)?.launcher || s.launcher)}${icon('chev-r')}</a>`).join('')}</div>`;
 }
 

@@ -845,3 +845,6 @@ button:focus-visible, a:focus-visible, [tabindex]:focus-visible, .field:focus-vi
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after { animation: none !important; transition: none !important; }
 }
+
+/* No status dots: state is said in words; problems are coloured text. */
+.side-foot .foot-warn { color: var(--danger); }
